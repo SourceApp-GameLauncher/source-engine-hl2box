@@ -521,18 +521,8 @@ static int CBaseCombatWeapon_GetSubType (lua_State *L) {
   return 1;
 }
 
-static int CBaseCombatWeapon_GetViewModel (lua_State *L) {
-  lua_pushstring(L, luaL_checkweapon(L, 1)->GetViewModel(luaL_optint(L, 2, 0)));
-  return 1;
-}
-
 static int CBaseCombatWeapon_GetViewModelSequenceDuration (lua_State *L) {
   lua_pushnumber(L, luaL_checkweapon(L, 1)->GetViewModelSequenceDuration());
-  return 1;
-}
-
-static int CBaseCombatWeapon_GetWeaponFlags (lua_State *L) {
-  lua_pushinteger(L, luaL_checkweapon(L, 1)->GetWeaponFlags());
   return 1;
 }
 
@@ -878,11 +868,6 @@ static int CBaseCombatWeapon_SetSubType (lua_State *L) {
   return 0;
 }
 
-static int CBaseCombatWeapon_SetViewModel (lua_State *L) {
-  luaL_checkweapon(L, 1)->SetViewModel();
-  return 0;
-}
-
 static int CBaseCombatWeapon_SetViewModelIndex (lua_State *L) {
   luaL_checkweapon(L, 1)->SetViewModelIndex(luaL_optint(L, 2, 0));
   return 0;
@@ -963,19 +948,6 @@ static int CBaseCombatWeapon_WeaponAutoAimScale (lua_State *L) {
   return 1;
 }
 
-static int CBaseCombatWeapon_WeaponIdle (lua_State *L) {
-  luaL_checkweapon(L, 1)->WeaponIdle();
-  return 0;
-}
-
-static int CBaseCombatWeapon_WeaponSound (lua_State *L) {
-  // HL2SB (2026-10-03): the optional soundtime read slot 2 -- the sound
-  // CATEGORY itself -- so WeaponSound(SINGLE) emitted with soundtime 1.0
-  // instead of "now".  It lives on argument 3.
-  luaL_checkweapon(L, 1)->WeaponSound((WeaponSound_t)luaL_checkint(L, 2), luaL_optnumber(L, 3, 0.0f));
-  return 0;
-}
-
 static int CBaseCombatWeapon_WeaponState (lua_State *L) {
   lua_pushinteger(L, luaL_checkweapon(L, 1)->WeaponState());
   return 1;
@@ -1014,9 +986,7 @@ static int CBaseCombatWeapon___index (lua_State *L) {
       }
       lua_pop(L, 2);
     }
-    CBasePlayer *pOwner = (CBasePlayer *)pWeapon->GetOwner();
-    if (pOwner) lua_pushplayer(L, pOwner); else lua_pushnil(L);
-    return 1;
+    return CBaseCombatWeapon_GetOwner(L);
   }
   if (Q_strcmp(field, "m_bAltFiresUnderwater") == 0)
     lua_pushboolean(L, pWeapon->m_bAltFiresUnderwater);
@@ -1316,9 +1286,7 @@ static const luaL_Reg CBaseCombatWeaponmeta[] = {
   {"GetWeaponViewModel", CBaseCombatWeapon_GetWeaponViewModel},
   {"GetWeaponWorldModel", CBaseCombatWeapon_GetWeaponWorldModel},
   {"GetSubType", CBaseCombatWeapon_GetSubType},
-  {"GetViewModel", CBaseCombatWeapon_GetViewModel},
   {"GetViewModelSequenceDuration", CBaseCombatWeapon_GetViewModelSequenceDuration},
-  {"GetWeaponFlags", CBaseCombatWeapon_GetWeaponFlags},
   {"GetWeaponIdleTime", CBaseCombatWeapon_GetWeaponIdleTime},
   {"GetWeight", CBaseCombatWeapon_GetWeight},
   {"GetWorldModel", CBaseCombatWeapon_GetWorldModel},
@@ -1365,7 +1333,6 @@ static const luaL_Reg CBaseCombatWeaponmeta[] = {
   {"SetPrimaryAmmoCount", CBaseCombatWeapon_SetPrimaryAmmoCount},
   {"SetSecondaryAmmoCount", CBaseCombatWeapon_SetSecondaryAmmoCount},
   {"SetSubType", CBaseCombatWeapon_SetSubType},
-  {"SetViewModel", CBaseCombatWeapon_SetViewModel},
   {"SetViewModelIndex", CBaseCombatWeapon_SetViewModelIndex},
   {"SetWeaponIdleTime", CBaseCombatWeapon_SetWeaponIdleTime},
   {"SetWeaponVisible", CBaseCombatWeapon_SetWeaponVisible},
@@ -1382,8 +1349,6 @@ static const luaL_Reg CBaseCombatWeaponmeta[] = {
   {"UsesSecondaryAmmo", CBaseCombatWeapon_UsesSecondaryAmmo},
   {"VisibleInWeaponSelection", CBaseCombatWeapon_VisibleInWeaponSelection},
   {"WeaponAutoAimScale", CBaseCombatWeapon_WeaponAutoAimScale},
-  {"WeaponIdle", CBaseCombatWeapon_WeaponIdle},
-  {"WeaponSound", CBaseCombatWeapon_WeaponSound},
   {"WeaponState", CBaseCombatWeapon_WeaponState},
   {"__index", CBaseCombatWeapon___index},
   {"__newindex", CBaseCombatWeapon___newindex},

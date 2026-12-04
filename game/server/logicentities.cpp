@@ -2763,3 +2763,249 @@ int CLogicBranchList::DrawDebugTextOverlays( void )
 
 	return text_offset;
 }
+
+
+//-----------------------------------------------------------------------------
+// Purpose: A relay that rolls a separate probability for each output.
+//-----------------------------------------------------------------------------
+#ifdef HL2SB
+class CLogicRandomOutputs : public CLogicalEntity
+{
+public:
+	DECLARE_CLASS( CLogicRandomOutputs, CLogicalEntity );
+	DECLARE_DATADESC();
+
+	void Activate() OVERRIDE;
+	void Think() OVERRIDE;
+	bool KeyValue( const char *pszKey, const char *pszValue ) OVERRIDE;
+
+private:
+	enum
+	{
+		SF_REMOVE_ON_FIRE = 1,
+		SF_ALLOW_FAST_RETRIGGER = 2,
+		OUTPUT_COUNT = 8,
+	};
+
+	void InputEnable( inputdata_t &inputdata ) { m_bDisabled = false; }
+	void InputDisable( inputdata_t &inputdata ) { m_bDisabled = true; }
+	void InputToggle( inputdata_t &inputdata ) { m_bDisabled = !m_bDisabled; }
+	void InputEnableRefire( inputdata_t &inputdata ) { m_bWaitForRefire = false; }
+	void InputCancelPending( inputdata_t &inputdata );
+	void InputTrigger( inputdata_t &inputdata );
+
+	bool m_bDisabled = false;
+	bool m_bWaitForRefire = false;
+	float m_flOnTriggerChance[OUTPUT_COUNT] = {};
+	COutputEvent m_OnTrigger[OUTPUT_COUNT];
+	COutputEvent m_OnSpawn;
+};
+
+LINK_ENTITY_TO_CLASS( logic_random_outputs, CLogicRandomOutputs );
+
+BEGIN_DATADESC( CLogicRandomOutputs )
+	DEFINE_KEYFIELD( m_bDisabled, FIELD_BOOLEAN, "StartDisabled" ),
+	DEFINE_FIELD( m_bWaitForRefire, FIELD_BOOLEAN ),
+	DEFINE_AUTO_ARRAY( m_flOnTriggerChance, FIELD_FLOAT ),
+
+	DEFINE_INPUTFUNC( FIELD_VOID, "Enable", InputEnable ),
+	DEFINE_INPUTFUNC( FIELD_VOID, "Disable", InputDisable ),
+	DEFINE_INPUTFUNC( FIELD_VOID, "Toggle", InputToggle ),
+	DEFINE_INPUTFUNC( FIELD_VOID, "EnableRefire", InputEnableRefire ),
+	DEFINE_INPUTFUNC( FIELD_VOID, "CancelPending", InputCancelPending ),
+	DEFINE_INPUTFUNC( FIELD_VOID, "Trigger", InputTrigger ),
+
+	DEFINE_OUTPUT( m_OnSpawn, "OnSpawn" ),
+	DEFINE_OUTPUT( m_OnTrigger[0], "OnTrigger1" ),
+	DEFINE_OUTPUT( m_OnTrigger[1], "OnTrigger2" ),
+	DEFINE_OUTPUT( m_OnTrigger[2], "OnTrigger3" ),
+	DEFINE_OUTPUT( m_OnTrigger[3], "OnTrigger4" ),
+	DEFINE_OUTPUT( m_OnTrigger[4], "OnTrigger5" ),
+	DEFINE_OUTPUT( m_OnTrigger[5], "OnTrigger6" ),
+	DEFINE_OUTPUT( m_OnTrigger[6], "OnTrigger7" ),
+	DEFINE_OUTPUT( m_OnTrigger[7], "OnTrigger8" ),
+END_DATADESC()
+
+bool CLogicRandomOutputs::KeyValue( const char *pszKey, const char *pszValue )
+{
+	if ( pszValue && pszValue[0] )
+	{
+		for ( int i = 0; i < OUTPUT_COUNT; ++i )
+		{
+			char szChanceKey[32];
+			// GMod's runtime uses zero-based chance keys despite its one-based FGD.
+			Q_snprintf( szChanceKey, sizeof( szChanceKey ), "OnTriggerChance%d", i );
+			if ( !Q_stricmp( pszKey, szChanceKey ) )
+			{
+				m_flOnTriggerChance[i] = atof( pszValue );
+				return true;
+			}
+		}
+	}
+	return BaseClass::KeyValue( pszKey, pszValue );
+}
+
+void CLogicRandomOutputs::Activate()
+{
+	BaseClass::Activate();
+	if ( m_OnSpawn.NumberOfElements() > 0 )
+		SetNextThink( gpGlobals->curtime + 0.01f );
+}
+
+void CLogicRandomOutputs::Think()
+{
+	m_OnSpawn.FireOutput( this, this );
+	if ( HasSpawnFlags( SF_REMOVE_ON_FIRE ) )
+		UTIL_Remove( this );
+}
+
+void CLogicRandomOutputs::InputCancelPending( inputdata_t &inputdata )
+{
+	g_EventQueue.CancelEvents( this );
+	m_bWaitForRefire = false;
+}
+
+void CLogicRandomOutputs::InputTrigger( inputdata_t &inputdata )
+{
+	if ( m_bDisabled || m_bWaitForRefire )
+		return;
+
+	for ( int i = 0; i < OUTPUT_COUNT; ++i )
+	{
+		if ( !( RandomFloat( 0.0f, 1.0f ) > m_flOnTriggerChance[i] ) )
+			m_OnTrigger[i].FireOutput( inputdata.pActivator, this );
+	}
+
+	if ( HasSpawnFlags( SF_REMOVE_ON_FIRE ) )
+	{
+		UTIL_Remove( this );
+		return;
+	}
+	if ( HasSpawnFlags( SF_ALLOW_FAST_RETRIGGER ) )
+		return;
+
+	// All connections count toward the lockout, even if their roll failed.
+	float flMaxDelay = 0.0f;
+	for ( int i = 0; i < OUTPUT_COUNT; ++i )
+		flMaxDelay = MAX( flMaxDelay, m_OnTrigger[i].GetMaxDelay() );
+
+	if ( flMaxDelay > 0.0f )
+	{
+		m_bWaitForRefire = true;
+		g_EventQueue.AddEvent( this, "EnableRefire", flMaxDelay + 0.001f, this, this );
+	}
+}
+
+class CLogicRegisterActivator : public CLogicalEntity
+{
+public:
+	DECLARE_CLASS( CLogicRegisterActivator, CLogicalEntity );
+	DECLARE_DATADESC();
+
+private:
+	void InputEnable( inputdata_t &inputdata ) { m_bDisabled = false; }
+	void InputDisable( inputdata_t &inputdata ) { m_bDisabled = true; }
+	void InputToggle( inputdata_t &inputdata ) { m_bDisabled = !m_bDisabled; }
+	void InputRegisterEntity( inputdata_t &inputdata );
+	void InputFire1( inputdata_t &inputdata ) { FireRegistered( 0 ); }
+	void InputFire2( inputdata_t &inputdata ) { FireRegistered( 1 ); }
+	void InputFire3( inputdata_t &inputdata ) { FireRegistered( 2 ); }
+	void InputFire4( inputdata_t &inputdata ) { FireRegistered( 3 ); }
+	void FireRegistered( int index );
+
+	bool m_bDisabled = false;
+	EHANDLE m_hRegisteredEntity;
+	COutputEvent m_OnRegisteredActivate[4];
+};
+
+LINK_ENTITY_TO_CLASS( logic_register_activator, CLogicRegisterActivator );
+
+BEGIN_DATADESC( CLogicRegisterActivator )
+	DEFINE_KEYFIELD( m_bDisabled, FIELD_BOOLEAN, "StartDisabled" ),
+	DEFINE_FIELD( m_hRegisteredEntity, FIELD_EHANDLE ),
+	DEFINE_INPUTFUNC( FIELD_VOID, "Enable", InputEnable ),
+	DEFINE_INPUTFUNC( FIELD_VOID, "Disable", InputDisable ),
+	DEFINE_INPUTFUNC( FIELD_VOID, "Toggle", InputToggle ),
+	DEFINE_INPUTFUNC( FIELD_VOID, "FireRegisteredAsActivator1", InputFire1 ),
+	DEFINE_INPUTFUNC( FIELD_VOID, "FireRegisteredAsActivator2", InputFire2 ),
+	DEFINE_INPUTFUNC( FIELD_VOID, "FireRegisteredAsActivator3", InputFire3 ),
+	DEFINE_INPUTFUNC( FIELD_VOID, "FireRegisteredAsActivator4", InputFire4 ),
+	DEFINE_INPUTFUNC( FIELD_STRING, "RegisterEntity", InputRegisterEntity ),
+	DEFINE_OUTPUT( m_OnRegisteredActivate[0], "OnRegisteredActivate1" ),
+	DEFINE_OUTPUT( m_OnRegisteredActivate[1], "OnRegisteredActivate2" ),
+	DEFINE_OUTPUT( m_OnRegisteredActivate[2], "OnRegisteredActivate3" ),
+	DEFINE_OUTPUT( m_OnRegisteredActivate[3], "OnRegisteredActivate4" ),
+END_DATADESC()
+
+void CLogicRegisterActivator::InputRegisterEntity( inputdata_t &inputdata )
+{
+	m_hRegisteredEntity = gEntList.FindEntityByName( NULL, inputdata.value.String(),
+		this, inputdata.pActivator, inputdata.pCaller );
+}
+
+void CLogicRegisterActivator::FireRegistered( int index )
+{
+	if ( !m_bDisabled && m_hRegisteredEntity )
+		m_OnRegisteredActivate[index].FireOutput( m_hRegisteredEntity.Get(), this );
+}
+
+class CLogicCoopManager : public CLogicalEntity
+{
+public:
+	DECLARE_CLASS( CLogicCoopManager, CLogicalEntity );
+	DECLARE_DATADESC();
+
+private:
+	void InputSetStateATrue( inputdata_t &inputdata ) { SetStates( true, m_bPlayerStateB ); }
+	void InputSetStateAFalse( inputdata_t &inputdata ) { SetStates( false, m_bPlayerStateB ); }
+	void InputToggleStateA( inputdata_t &inputdata ) { SetStates( !m_bPlayerStateA, m_bPlayerStateB ); }
+	void InputSetStateBTrue( inputdata_t &inputdata ) { SetStates( m_bPlayerStateA, true ); }
+	void InputSetStateBFalse( inputdata_t &inputdata ) { SetStates( m_bPlayerStateA, false ); }
+	void InputToggleStateB( inputdata_t &inputdata ) { SetStates( m_bPlayerStateA, !m_bPlayerStateB ); }
+	void SetStates( bool stateA, bool stateB );
+
+	bool m_bPlayerStateA = false;
+	bool m_bPlayerStateB = false;
+	COutputEvent m_OnChangeToAllTrue;
+	COutputEvent m_OnChangeToAnyTrue;
+	COutputEvent m_OnChangeToAllFalse;
+	COutputEvent m_OnChangeToAnyFalse;
+};
+
+LINK_ENTITY_TO_CLASS( logic_coop_manager, CLogicCoopManager );
+
+BEGIN_DATADESC( CLogicCoopManager )
+	DEFINE_KEYFIELD( m_bPlayerStateA, FIELD_BOOLEAN, "DefaultPlayerStateA" ),
+	DEFINE_KEYFIELD( m_bPlayerStateB, FIELD_BOOLEAN, "DefaultPlayerStateB" ),
+	DEFINE_INPUTFUNC( FIELD_VOID, "SetStateATrue", InputSetStateATrue ),
+	DEFINE_INPUTFUNC( FIELD_VOID, "SetStateAFalse", InputSetStateAFalse ),
+	DEFINE_INPUTFUNC( FIELD_VOID, "ToggleStateA", InputToggleStateA ),
+	DEFINE_INPUTFUNC( FIELD_VOID, "SetStateBTrue", InputSetStateBTrue ),
+	DEFINE_INPUTFUNC( FIELD_VOID, "SetStateBFalse", InputSetStateBFalse ),
+	DEFINE_INPUTFUNC( FIELD_VOID, "ToggleStateB", InputToggleStateB ),
+	DEFINE_OUTPUT( m_OnChangeToAllTrue, "OnChangeToAllTrue" ),
+	DEFINE_OUTPUT( m_OnChangeToAnyTrue, "OnChangeToAnyTrue" ),
+	DEFINE_OUTPUT( m_OnChangeToAllFalse, "OnChangeToAllFalse" ),
+	DEFINE_OUTPUT( m_OnChangeToAnyFalse, "OnChangeToAnyFalse" ),
+END_DATADESC()
+
+void CLogicCoopManager::SetStates( bool stateA, bool stateB )
+{
+	const bool oldStateA = m_bPlayerStateA;
+	const bool oldStateB = m_bPlayerStateB;
+	if ( stateA == oldStateA && stateB == oldStateB )
+		return;
+
+	m_bPlayerStateA = stateA;
+	m_bPlayerStateB = stateB;
+
+	if ( stateA && stateB )
+		m_OnChangeToAllTrue.FireOutput( this, this );
+	else if ( !stateA && !stateB )
+		m_OnChangeToAllFalse.FireOutput( this, this );
+	else if ( ( stateA && !oldStateA ) || ( stateB && !oldStateB ) )
+		m_OnChangeToAnyTrue.FireOutput( this, this );
+	else
+		m_OnChangeToAnyFalse.FireOutput( this, this );
+}
+#endif

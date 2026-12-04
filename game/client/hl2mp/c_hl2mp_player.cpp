@@ -24,18 +24,10 @@
 #include "activitylist.h"		// HL2SB: ActivityList_NameForIndex() for the act command
 #include "collisionutils.h"
 
-// HL2SB: the in_camera.cpp free wrappers. These are what the `thirdperson` /
-// `firstperson` console commands call; unlike CInput::CAM_ToThirdPerson() they also
-// run g_ThirdPersonManager.SetOverridingThirdPerson(), which is the bit CAM_Think()
-// honours - calling only the CInput member gets reverted every frame (log evidence:
-// "actcam=1 thirdperson=0" and the local player never entered the render list).
-extern void CAM_ToThirdPerson( void );
-extern void CAM_ToFirstPerson( void );
-
 #if defined( LUA_SDK )
 #include "luamanager.h"
 #include "lbaseentity_shared.h"
-#include "weapon_hl2mpbase_scriptedweapon.h"	// HL2SB: SWEP:TranslateFOV / SWEP:CalcView dispatch
+#include "weapon_hl2mpbase_scriptedweapon.h"	// HL2SB: SWEP:TranslateFOV dispatch
 #include "lgametrace.h"
 #include "lhl2mp_player_shared.h"
 #include "ltakedamageinfo.h"
@@ -572,19 +564,6 @@ bool C_HL2MP_Player::CreateMove( float flInputSampleTime, CUserCmd *pCmd )
 	return result;
 }
 
-// HL2SB: explicit first/third person toggle (bindable, e.g. bind F "hl2sb_vcam").
-// Vehicle third-person was removed again - it needed a per-vehicle flag and its own
-// camera/trace work and kept misbehaving, so this is on-foot only.
-static void CC_HL2SB_VCam( const CCommand &args )
-{
-	if ( input->CAM_IsThirdPerson() )
-		::CAM_ToFirstPerson();
-	else
-		::CAM_ToThirdPerson();
-}
-
-static ConCommand hl2sb_vcam( "hl2sb_vcam", CC_HL2SB_VCam, "Toggle first/third person.", FCVAR_CLIENTDLL );
-
 void C_HL2MP_Player::ClientThink( void )
 {
 	// ---------------------------------------------------------------------------
@@ -833,10 +812,18 @@ void C_HL2MP_Player::AddEntity( void )
 	// Zero out model pitch, blending takes care of all of it.
 	SetLocalAnglesDim( X_INDEX, 0 );
 
-	if( this != C_BasePlayer::GetLocalPlayer() )
+#ifdef HL2SB
+	if ( !IsLocalPlayer() || !LocalPlayerInFirstPersonView() )
+#else
+	if ( !IsLocalPlayer() )
+#endif
 	{
 		if ( IsEffectActive( EF_DIMLIGHT ) )
 		{
+#ifdef HL2SB
+			Vector vecOrigin, vForward, vRight, vUp;
+			GetFlashlightTransform( vecOrigin, vForward, vRight, vUp );
+#else
 			int iAttachment = LookupAttachment( "anim_attachment_RH" );
 
 			if ( iAttachment < 0 )
@@ -849,6 +836,7 @@ void C_HL2MP_Player::AddEntity( void )
 
 			Vector vForward;
 			AngleVectors( eyeAngles, &vForward );
+#endif
 				
 			trace_t tr;
 			UTIL_TraceLine( vecOrigin, vecOrigin + (vForward * 200), MASK_SHOT, this, COLLISION_GROUP_NONE, &tr );
@@ -892,13 +880,16 @@ void C_HL2MP_Player::AddEntity( void )
 
 				beams->UpdateBeamInfo( m_pFlashlightBeam, beamInfo );
 
-				dlight_t *el = effects->CL_AllocDlight( 0 );
-				el->origin = tr.endpos;
-				el->radius = 50; 
-				el->color.r = 200;
-				el->color.g = 200;
-				el->color.b = 200;
-				el->die = gpGlobals->curtime + 0.1;
+				if ( !IsLocalPlayer() )
+				{
+					dlight_t *el = effects->CL_AllocDlight( 0 );
+					el->origin = tr.endpos;
+					el->radius = 50;
+					el->color.r = 200;
+					el->color.g = 200;
+					el->color.b = 200;
+					el->die = gpGlobals->curtime + 0.1;
+				}
 			}
 		}
 		else if ( m_pFlashlightBeam )
@@ -906,6 +897,12 @@ void C_HL2MP_Player::AddEntity( void )
 			ReleaseFlashlight();
 		}
 	}
+#ifdef HL2SB
+	else if ( m_pFlashlightBeam )
+	{
+		ReleaseFlashlight();
+	}
+#endif
 }
 
 ShadowType_t C_HL2MP_Player::ShadowCastType( void ) 
@@ -918,6 +915,30 @@ ShadowType_t C_HL2MP_Player::ShadowCastType( void )
 		return SHADOWS_NONE;
 
 	return SHADOWS_RENDER_TO_TEXTURE_DYNAMIC;
+}
+
+
+void C_HL2MP_Player::GetShadowRenderBounds( Vector &mins, Vector &maxs, ShadowType_t shadowType )
+{
+	static ConVarRef gamemode( "gamemode" );
+	if ( !gamemode.IsValid() || Q_stricmp( gamemode.GetString(), "sandbox" ) != 0 )
+	{
+		BaseClass::GetShadowRenderBounds( mins, maxs, shadowType );
+		return;
+	}
+
+	if ( shadowType == SHADOWS_SIMPLE )
+	{
+		mins = CollisionProp()->OBBMins();
+		maxs = CollisionProp()->OBBMaxs();
+		return;
+	}
+
+	// Leave room for the player's posed silhouette in the projected shadow.
+	GetRenderBounds( mins, maxs );
+	const Vector padding( 28.0f, 28.0f, 0.0f );
+	mins -= padding;
+	maxs += padding;
 }
 
 
@@ -1253,13 +1274,8 @@ void C_HL2MP_Player::CalcView( Vector &eyeOrigin, QAngle &eyeAngles, float &zNea
 
 	BaseClass::CalcView( eyeOrigin, eyeAngles, zNear, zFar, fov );
 
-	// HL2SB: GMod's weapon view hooks, for the LOCAL player's view only.
-	// SWEP:TranslateFOV is what turns the camera's Zoom networked var into an
-	// actual field of view, and SWEP:CalcView is where the camera applies its
-	// Roll.  Both are dispatched only for scripted (Lua SWEP) weapons, so stock
-	// weapons and other players' views keep the unmodified engine result; GMod
-	// applies TranslateFOV in this same view path (not in C_BasePlayer::GetFOV),
-	// which keeps c_effects.cpp / cs_hud_scope.cpp readers on the stock value.
+	// SWEP:TranslateFOV supplies the FOV passed to the gamemode's CalcView.
+	// The base gamemode dispatches SWEP:CalcView after its other view hooks.
 #if defined( LUA_SDK )
 	if ( this == C_BasePlayer::GetLocalPlayer() )
 	{
@@ -1270,7 +1286,6 @@ void C_HL2MP_Player::CalcView( Vector &eyeOrigin, QAngle &eyeAngles, float &zNea
 			CHL2MPScriptedWeapon *pScripted = static_cast<CHL2MPScriptedWeapon *>( pWeapon );
 
 			fov = pScripted->TranslateFOV( fov );
-			pScripted->CalcView( this, eyeOrigin, eyeAngles, fov );
 		}
 	}
 #endif

@@ -712,6 +712,20 @@ LUA_BINDING_BEGIN( Renders, DrawBox, "library", "Draws an oriented box with the 
 }
 LUA_BINDING_END()
 
+LUA_BINDING_BEGIN( Renders, DrawWireframeBox, "library", "Draws a wireframe box in 3D space.", "client" )
+{
+    const Vector origin = luaL_checkvector( L, 1 );
+    const QAngle angles = luaL_checkangle( L, 2 );
+    const Vector mins = luaL_checkvector( L, 3 );
+    const Vector maxs = luaL_checkvector( L, 4 );
+    const lua_Color color = luaL_optcolor( L, 5, Color( 255, 255, 255, 255 ) );
+    const bool writeZ = lua_toboolean( L, 6 ) != 0;
+    RenderWireframeBox( origin, angles, mins, maxs,
+        Color( color.r(), color.g(), color.b(), color.a() ), writeZ );
+    return 0;
+}
+LUA_BINDING_END()
+
 LUA_BINDING_BEGIN( Renders, SupportsPixelShaders_2_0, "library", "Queries pixel shader 2.0 support.", "client" )
 {
     lua_pushboolean( L, g_pMaterialSystemHardwareConfig &&
@@ -1636,11 +1650,21 @@ static void HL2SB_ForgetLuaCameraScope( LuaCameraScope scope )
   }
 }
 
-static void HL2SB_PushCam2DMatrices()
+static IHL2SBCameraSurfacePaint *HL2SB_GetCameraSurfacePaint()
+{
+  return g_pMatSystemSurface ? static_cast<IHL2SBCameraSurfacePaint *>(
+      g_pMatSystemSurface->QueryInterface( HL2SB_CAMERA_SURFACE_PAINT_VERSION ) ) : NULL;
+}
+
+static void HL2SB_PushCam2D()
 {
   CMatRenderContextPtr pRenderContext( materials );
   int x, y, width, height;
   pRenderContext->GetViewport( x, y, width, height );
+
+  // Flush the outer panel's text before switching to the 2D camera matrices.
+  if ( IHL2SBCameraSurfacePaint *paint = HL2SB_GetCameraSurfacePaint() )
+    paint->PushCameraPaint( width, height );
 
   pRenderContext->MatrixMode( MATERIAL_PROJECTION );
   pRenderContext->PushMatrix();
@@ -1657,8 +1681,11 @@ static void HL2SB_PushCam2DMatrices()
   pRenderContext->LoadIdentity();
 }
 
-static void HL2SB_PopCam2DMatrices()
+static void HL2SB_PopCam2D()
 {
+  if ( IHL2SBCameraSurfacePaint *paint = HL2SB_GetCameraSurfacePaint() )
+    paint->PopCameraPaint();
+
   CMatRenderContextPtr pRenderContext( materials );
   pRenderContext->MatrixMode( MATERIAL_PROJECTION );
   pRenderContext->PopMatrix();
@@ -1677,7 +1704,7 @@ static int cam_Start (lua_State *L) {
 
   if ( !Q_stricmp( pszType, "2D" ) )
   {
-    HL2SB_PushCam2DMatrices();
+    HL2SB_PushCam2D();
     s_nCam2DDepth++;
     s_LuaCameraScopes.AddToTail( LUA_CAMERA_2D );
     return 0;
@@ -1745,7 +1772,7 @@ static int cam_End2D (lua_State *L) {
   }
   s_nCam2DDepth--;
   HL2SB_ForgetLuaCameraScope( LUA_CAMERA_2D );
-  HL2SB_PopCam2DMatrices();
+  HL2SB_PopCam2D();
   return 0;
 }
 

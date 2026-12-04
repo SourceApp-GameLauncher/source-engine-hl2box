@@ -839,15 +839,12 @@ void CBaseCombatWeapon::MakeTracer( const Vector &vecTracerSrc, const trace_t &t
 
 	const char *pszTracerName = GetTracerType();
 
-	// HL2SB (2026-09-23): tracers are OPT-IN, same gate as
-	// CBaseEntity::MakeTracer.  No bullet.TracerName (handled by the
-	// HL2SB_HasShotTracerName branch above) AND no weapon/NPC declaration
-	// (GetTracerType() empty - stock weapons) means this shot asked for no
-	// tracer, and the default ammo-style tracer must draw NOTHING.  Weapons
-	// that declare one (floor turret "AR2Tracer", ...) still pass.
+	// Native NPC weapon shots can use the ammo's stock tracer.
 	if ( pszTracerName == NULL || pszTracerName[0] == '\0' )
 	{
-		return;
+		if ( !HL2SB_UseDefaultShotTracer() )
+			return;
+		pszTracerName = NULL;
 	}
 
 	Vector vNewSrc = vecTracerSrc;
@@ -2433,9 +2430,28 @@ void CBaseCombatWeapon::MaintainIdealActivity( void )
 bool CBaseCombatWeapon::SetIdealActivity( Activity ideal )
 {
 	MDLCACHE_CRITICAL_SECTION();
+	CBaseAnimating *pSequenceSource = this;
 	int	idealSequence = SelectWeightedSequence( ideal );
 
-	if ( idealSequence == -1 )
+#if defined( CLIENT_DLL ) && defined( HL2SB )
+	if ( idealSequence == ACTIVITY_NOT_AVAILABLE && !IsScripted() )
+	{
+		// A third-person draw can leave the weapon entity using its world model.
+		// The selected weapon's own viewmodel still has the first-person activities.
+		CBasePlayer *pOwner = ToBasePlayer( GetOwner() );
+		CBaseViewModel *pViewModel = pOwner && pOwner->GetActiveWeapon() == this
+			? pOwner->GetViewModel( m_nViewModelIndex, false ) : NULL;
+		const char *pModelName = GetViewModel( m_nViewModelIndex );
+		if ( pViewModel && pViewModel->GetOwningWeapon() == this && pViewModel->GetModel()
+			&& pModelName && !Q_stricmp( modelinfo->GetModelName( pViewModel->GetModel() ), pModelName ) )
+		{
+			pSequenceSource = pViewModel;
+			idealSequence = pViewModel->SelectWeightedSequence( ideal );
+		}
+	}
+#endif
+
+	if ( idealSequence == ACTIVITY_NOT_AVAILABLE )
 		return false;
 
 	//Take the new activity
@@ -2443,26 +2459,28 @@ bool CBaseCombatWeapon::SetIdealActivity( Activity ideal )
 	m_nIdealSequence = idealSequence;
 
 	//Find the next sequence in the potential chain of sequences leading to our ideal one
-	int nextSequence = FindTransitionSequence( GetSequence(), m_nIdealSequence, NULL );
+	int nextSequence = pSequenceSource->FindTransitionSequence( pSequenceSource->GetSequence(), m_nIdealSequence, NULL );
+	if ( pSequenceSource != this && nextSequence == ACTIVITY_NOT_AVAILABLE )
+		nextSequence = m_nIdealSequence;
 
 	// Don't use transitions when we're deploying
 	if ( ideal != ACT_VM_DRAW && IsWeaponVisible() && nextSequence != m_nIdealSequence )
 	{
 		//Set our activity to the next transitional animation
 		SetActivity( ACT_TRANSITION );
-		SetSequence( nextSequence );	
-		SendViewModelAnim( nextSequence );
 	}
 	else
 	{
 		//Set our activity to the ideal
 		SetActivity( m_IdealActivity );
-		SetSequence( m_nIdealSequence );	
-		SendViewModelAnim( m_nIdealSequence );
+		nextSequence = m_nIdealSequence;
 	}
+	if ( pSequenceSource == this )
+		SetSequence( nextSequence );
+	SendViewModelAnim( nextSequence );
 
 	//Set the next time the weapon will idle
-	SetWeaponIdleTime( gpGlobals->curtime + SequenceDuration() );
+	SetWeaponIdleTime( gpGlobals->curtime + pSequenceSource->SequenceDuration() );
 	return true;
 }
 

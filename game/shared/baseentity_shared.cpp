@@ -1661,6 +1661,7 @@ typedef CTraceFilterSimpleList CBulletsTraceFilter;
 // per-entity bookkeeping.
 //-----------------------------------------------------------------------------
 static char s_szHL2SB_BulletTracerName[ 64 ] = { 0 };
+static bool s_bHL2SB_NextBulletFromLua = false;
 
 // Defined in weapon_hl2mpbase_scriptedweapon.cpp (the dispatch needs the
 // scripted weapon class): wiki WEAPON:GetTracerOrigin() of the shooter's
@@ -1675,10 +1676,53 @@ extern bool HL2SB_GetWeaponTracerOrigin( CBaseEntity *pShooter, Vector &vecOut )
 // onto seal6-c4 while weapon_nyangun was firing).  The local shooter's tracer is
 // drawn from MakeTracer() during prediction (bDoServerEffects is true on the
 // client), so this shot-scoped name is what makes rainbow tracers appear.
-static char s_szHL2SB_ShotTracerName[ 64 ] = { 0 };
+class CScopedBulletTracer
+{
+public:
+	CScopedBulletTracer( const char *pszName, bool bAllowDefault )
+		: name( pszName ), allowDefault( bAllowDefault ), previous( current )
+	{
+		current = this;
+	}
+
+	~CScopedBulletTracer()
+	{
+		current = previous;
+	}
+
+	const char *const name;
+	const bool allowDefault;
+	static const CScopedBulletTracer *current;
+
+private:
+	const CScopedBulletTracer *const previous;
+};
+
+const CScopedBulletTracer *CScopedBulletTracer::current = NULL;
+
+#ifdef LUA_SDK
+// Defined in game/shared/lua/lbaseentity_shared.cpp (luamanager.h is not on
+// this file's include path).
+struct lua_State;
+extern void HL2SB_ConsumeLuaBulletOptions( lua_State **ppCallbackState, int *pnCallbackRef, EHANDLE *phInflictor );
+extern void HL2SB_ReleaseLuaBulletCallback( lua_State *pState, int nCallbackRef );
+extern void HL2SB_InvokeLuaBulletCallback( lua_State *pState, int nCallbackRef, CBaseEntity *pAttacker, trace_t &tr, CTakeDamageInfo &dmgInfo, bool *pbDoDamage, bool *pbDoEffects );
+
+class CScopedLuaBulletCallback
+{
+public:
+	CScopedLuaBulletCallback( lua_State *pState, int nRef ) : m_pState( pState ), m_nRef( nRef ) {}
+	~CScopedLuaBulletCallback() { HL2SB_ReleaseLuaBulletCallback( m_pState, m_nRef ); }
+
+private:
+	lua_State *m_pState;
+	int m_nRef;
+};
+#endif
 
 void HL2SB_SetNextBulletTracerName( const char *pszName )
 {
+	s_bHL2SB_NextBulletFromLua = true;
 	// Too long to carry: keep nothing rather than a truncated name, which would
 	// resolve to a different string-table entry (or none) on the receiving side.
 	if ( pszName != NULL && Q_strlen( pszName ) >= (int)sizeof( s_szHL2SB_BulletTracerName ) )
@@ -1689,22 +1733,25 @@ void HL2SB_SetNextBulletTracerName( const char *pszName )
 	Q_strncpy( s_szHL2SB_BulletTracerName, ( pszName != NULL ) ? pszName : "", sizeof( s_szHL2SB_BulletTracerName ) );
 }
 
-const char *HL2SB_ConsumeBulletTracerName( void )
-{
-	static char s_szConsumed[ 64 ];
-	Q_strncpy( s_szConsumed, s_szHL2SB_BulletTracerName, sizeof( s_szConsumed ) );
-	s_szHL2SB_BulletTracerName[ 0 ] = '\0';
-	return s_szConsumed;
-}
-
 bool HL2SB_HasShotTracerName( void )
 {
-	return s_szHL2SB_ShotTracerName[ 0 ] != '\0';
+	return CScopedBulletTracer::current && CScopedBulletTracer::current->name[ 0 ] != '\0';
+}
+
+bool HL2SB_UseDefaultShotTracer( void )
+{
+	return CScopedBulletTracer::current && CScopedBulletTracer::current->allowDefault;
 }
 
 void CBaseEntity::FireBullets( const FireBulletsInfo_t &info )
 {
 #ifdef LUA_SDK
+  lua_State *pLuaCallbackState = NULL;
+  int nLuaCallbackRef = -2;
+  EHANDLE hLuaInflictor;
+  HL2SB_ConsumeLuaBulletOptions( &pLuaCallbackState, &nLuaCallbackRef, &hLuaInflictor );
+  CScopedLuaBulletCallback scopedLuaCallback( pLuaCallbackState, nLuaCallbackRef );
+
   CBaseCombatWeapon *shotWeapon = dynamic_cast<CBaseCombatWeapon *>(this);
   CBaseCombatCharacter *shooter = MyCombatCharacterPointer();
   if (!shotWeapon && shooter) shotWeapon = shooter->GetActiveWeapon();
@@ -1722,9 +1769,12 @@ void CBaseEntity::FireBullets( const FireBulletsInfo_t &info )
 	// HL2SB: consume the tracer effect name a scripted weapon published for this
 	// shot (see HL2SB_SetNextBulletTracerName).  Consumed unconditionally, even
 	// on paths that never use it, so a stale name can never attach itself to a
-	// later shot.  Also parked in the shot-scoped buffer MakeTracer() reads.
-	const char *pszScriptedTracerName = HL2SB_ConsumeBulletTracerName();
-	Q_strncpy( s_szHL2SB_ShotTracerName, pszScriptedTracerName, sizeof( s_szHL2SB_ShotTracerName ) );
+	// later shot. Native non-player shots can use the ammo's default tracer.
+	char szScriptedTracerName[ sizeof( s_szHL2SB_BulletTracerName ) ];
+	Q_strncpy( szScriptedTracerName, s_szHL2SB_BulletTracerName, sizeof( szScriptedTracerName ) );
+	s_szHL2SB_BulletTracerName[ 0 ] = '\0';
+	const bool bAllowDefaultTracer = IsServer() && !IsPlayer() && !s_bHL2SB_NextBulletFromLua;
+	s_bHL2SB_NextBulletFromLua = false;
 
 #if defined( GAME_DLL ) && defined( LUA_SDK )
 	// HL2SB GMod compat (2026-10-03): hook.Run( "EntityFireBullets", ent, bullet )
@@ -1748,25 +1798,18 @@ void CBaseEntity::FireBullets( const FireBulletsInfo_t &info )
 	const bool bHasScriptedTracerSrc = HL2SB_GetWeaponTracerOrigin( this, vecScriptedTracerSrc );
 
 #if defined( HL2MP ) && defined( GAME_DLL ) && !defined( CLIENT_DLL )
-	// HL2SB: server-side HL2MP players ship the shot as a TE instead of doing
-	// server effects (the receiving client draws it).  The CLIENT must KEEP
-	// bDoServerEffects = true: during prediction it draws its own impacts and
-	// tracers locally (DoImpactEffect + MakeTracer -> UTIL_Tracer ->
-	// DispatchEffect), which is exactly GMod's contract -- you see your own
-	// shots from prediction, everyone else's from the TE.  This build's client
-	// compiles with GAME_DLL defined, so without the !CLIENT_DLL guard the
-	// local shooter drew NOTHING: the measured session showed serverFx=0 on the
-	// client, every tracer branch swallowed, and only the first shot's bounce
-	// arriving (before the prediction suppress kicked in).
-	bDoServerEffects = false;
+	// The player shot message reconstructs predicted player shots and only
+	// carries a player index. NPCs and map guns use their server trace and
+	// their own MakeTracer and DoImpactEffect overrides.
+	bDoServerEffects = !IsPlayer();
 #endif
 
 #if defined( GAME_DLL )
-	if( IsPlayer() )
+	if ( CBasePlayer *pPlayer = ToBasePlayer( this ) )
 	{
-		CBasePlayer *pPlayer = dynamic_cast<CBasePlayer*>(this);
-
-		int rumbleEffect = pPlayer->GetActiveWeapon()->GetRumbleEffect();
+		// A scripted shot can outlive the weapon that started it.
+		CBaseCombatWeapon *pWeapon = pPlayer->GetActiveWeapon();
+		int rumbleEffect = pWeapon ? pWeapon->GetRumbleEffect() : RUMBLE_INVALID;
 
 		if( rumbleEffect != RUMBLE_INVALID )
 		{
@@ -1795,6 +1838,8 @@ void CBaseEntity::FireBullets( const FireBulletsInfo_t &info )
 
 	// the default attacker is ourselves
 	CBaseEntity *pAttacker = info.m_pAttacker ? info.m_pAttacker : this;
+	EHANDLE hSelf( this );
+	EHANDLE hAttacker( pAttacker );
 
 	// Make sure we don't have a dangling damage target from a recursive call
 	if ( g_MultiDamage.GetTarget() != NULL )
@@ -2022,6 +2067,7 @@ void CBaseEntity::FireBullets( const FireBulletsInfo_t &info )
 		}
 
 		Vector vecTracerDest = tr.endpos;
+		bool bCallbackEffects = true;
 
 		// do damage, paint decals
 		if (tr.fraction != 1.0)
@@ -2040,12 +2086,22 @@ void CBaseEntity::FireBullets( const FireBulletsInfo_t &info )
 			{
 				bHitWater = HandleShotImpactingWater( info, vecEnd, &traceFilter, &vecTracerDest );
 			}
+		}
 
+		const bool bHitSomething = ( tr.fraction != 1.0 && tr.m_pEnt != NULL );
+		const bool bDoDamageAndImpact = bHitSomething && ( !bHitWater || ( ( info.m_nFlags & FIRE_BULLETS_DONT_HIT_UNDERWATER ) == 0 ) );
+		bool bRunCallback = false;
+#ifdef LUA_SDK
+		bRunCallback = ( nLuaCallbackRef >= 0 );
+#endif
+
+		if ( bDoDamageAndImpact || bRunCallback )
+		{
 			float flActualDamage = info.m_flDamage;
 
 			// If we hit a player, and we have player damage specified, use that instead
 			// Adrian: Make sure to use the currect value if we hit a vehicle the player is currently driving.
-			if ( iPlayerDamage )
+			if ( bHitSomething && iPlayerDamage )
 			{
 				if ( tr.m_pEnt->IsPlayer() )
 				{
@@ -2065,48 +2121,95 @@ void CBaseEntity::FireBullets( const FireBulletsInfo_t &info )
 			int nActualDamageType = nDamageType;
 			if ( flActualDamage == 0.0 )
 			{
-				flActualDamage = g_pGameRules->GetAmmoDamage( pAttacker, tr.m_pEnt, info.m_iAmmoType );
+				if ( bHitSomething )
+				{
+					flActualDamage = g_pGameRules->GetAmmoDamage( pAttacker, tr.m_pEnt, info.m_iAmmoType );
+				}
 			}
 			else
 			{
 				nActualDamageType = nDamageType | ((flActualDamage > 16) ? DMG_ALWAYSGIB : DMG_NEVERGIB );
 			}
 
-			if ( !bHitWater || ((info.m_nFlags & FIRE_BULLETS_DONT_HIT_UNDERWATER) == 0) )
+			CBaseEntity *pInflictor = this;
+#ifdef LUA_SDK
+			if ( hLuaInflictor.Get() != NULL )
 			{
-				// Damage specified by function parameter
-				CTakeDamageInfo dmgInfo( this, pAttacker, flActualDamage, nActualDamageType );
-				ModifyFireBulletsDamage( &dmgInfo );
-				CalculateBulletDamageForce( &dmgInfo, info.m_iAmmoType, vecDir, tr.endpos );
-				dmgInfo.ScaleDamageForce( info.m_flDamageForceScale );
-				dmgInfo.SetAmmoType( info.m_iAmmoType );
-				tr.m_pEnt->DispatchTraceAttack( dmgInfo, vecDir, &tr );
-			
-				if ( ToBaseCombatCharacter( tr.m_pEnt ) )
+				pInflictor = hLuaInflictor.Get();
+			}
+#endif
+
+			// Damage specified by function parameter
+			CTakeDamageInfo dmgInfo( pInflictor, pAttacker, flActualDamage, nActualDamageType );
+			ModifyFireBulletsDamage( &dmgInfo );
+			CalculateBulletDamageForce( &dmgInfo, info.m_iAmmoType, vecDir, tr.endpos );
+			dmgInfo.ScaleDamageForce( info.m_flDamageForceScale );
+			dmgInfo.SetAmmoType( info.m_iAmmoType );
+
+			bool bCallbackDamage = true;
+
+#ifdef LUA_SDK
+			if ( nLuaCallbackRef >= 0 )
+			{
+				EHANDLE hHitEntity( tr.m_pEnt );
+
+				// Flush accumulated MultiDamage before Lua runs: util.BlastDamage or a
+				// recursive FireBullets inside Callback resets g_MultiDamage.
+				if ( g_MultiDamage.GetTarget() != NULL )
 				{
-					flCumulativeDamage += dmgInfo.GetDamage();
+					ApplyMultiDamage();
+				}
+				ClearMultiDamage();
+
+				HL2SB_InvokeLuaBulletCallback( pLuaCallbackState, nLuaCallbackRef, pAttacker, tr, dmgInfo, &bCallbackDamage, &bCallbackEffects );
+
+				if ( g_MultiDamage.GetTarget() != NULL )
+				{
+					ApplyMultiDamage();
+				}
+				ClearMultiDamage();
+				g_MultiDamage.SetDamageType( nDamageType | DMG_NEVERGIB );
+
+				tr.m_pEnt = hHitEntity.Get();
+				pAttacker = hAttacker.Get();
+			}
+#endif
+
+			if ( bDoDamageAndImpact && tr.m_pEnt != NULL )
+			{
+				if ( bCallbackDamage )
+				{
+					tr.m_pEnt->DispatchTraceAttack( dmgInfo, vecDir, &tr );
+
+					if ( ToBaseCombatCharacter( tr.m_pEnt ) )
+					{
+						flCumulativeDamage += dmgInfo.GetDamage();
+					}
 				}
 
-				if ( bStartedInWater || !bHitWater || (info.m_nFlags & FIRE_BULLETS_ALLOW_WATER_SURFACE_IMPACTS) )
+				if ( bCallbackEffects )
 				{
-					if ( bDoServerEffects == true )
+					if ( bStartedInWater || !bHitWater || (info.m_nFlags & FIRE_BULLETS_ALLOW_WATER_SURFACE_IMPACTS) )
 					{
-						DoImpactEffect( tr, nDamageType );
+						if ( bDoServerEffects == true )
+						{
+							DoImpactEffect( tr, nDamageType );
+						}
+						else
+						{
+							bDoImpacts = true;
+						}
 					}
 					else
 					{
-						bDoImpacts = true;
+						// We may not impact, but we DO need to affect ragdolls on the client
+						CEffectData data;
+						data.m_vStart = tr.startpos;
+						data.m_vOrigin = tr.endpos;
+						data.m_nDamageType = nDamageType;
+
+						DispatchEffect( "RagdollImpact", data );
 					}
-				}
-				else
-				{
-					// We may not impact, but we DO need to affect ragdolls on the client
-					CEffectData data;
-					data.m_vStart = tr.startpos;
-					data.m_vOrigin = tr.endpos;
-					data.m_nDamageType = nDamageType;
-					
-					DispatchEffect( "RagdollImpact", data );
 				}
 	
 #ifdef GAME_DLL
@@ -2119,8 +2222,11 @@ void CBaseEntity::FireBullets( const FireBulletsInfo_t &info )
 			}
 		}
 
+		if ( hSelf.Get() == NULL )
+			break;
+
 		// See if we hit glass
-		if ( tr.m_pEnt != NULL )
+		if ( bCallbackEffects && tr.m_pEnt != NULL )
 		{
 #ifdef GAME_DLL
 			surfacedata_t *psurf = physprops->GetSurfaceData( tr.surface.surfaceProps );
@@ -2157,6 +2263,7 @@ void CBaseEntity::FireBullets( const FireBulletsInfo_t &info )
 				}
 #endif //#ifdef PORTAL
 
+				CScopedBulletTracer tracerContext( szScriptedTracerName, bAllowDefaultTracer );
 				MakeTracer( vecTracerSrc, Tracer, pAmmoDef->TracerType(info.m_iAmmoType) );
 
 #ifdef PORTAL
@@ -2201,10 +2308,6 @@ void CBaseEntity::FireBullets( const FireBulletsInfo_t &info )
 		iSeed++;
 	}
 
-	// HL2SB: the shot is done; do not let this name bleed into a later
-	// MakeTracer() from a different FireBullets() that never published one.
-	s_szHL2SB_ShotTracerName[ 0 ] = '\0';
-
 #if defined( HL2MP ) && defined( GAME_DLL )
 	if ( bDoServerEffects == false )
 	{
@@ -2233,7 +2336,7 @@ void CBaseEntity::FireBullets( const FireBulletsInfo_t &info )
 		TE_HL2MPFireBullets( entindex(),
 							 ( bHasScriptedTracerSrc ) ? vecScriptedTracerSrc : tr.startpos,
 							 info.m_vecDirShooting, info.m_iAmmoType, iEffectSeed, info.m_iShots, info.m_vecSpread.x, bDoTracers, bDoImpacts,
-							 ( pszScriptedTracerName[ 0 ] != '\0' ) ? pszScriptedTracerName : GetTracerType(),
+							 bDoTracers ? ( ( szScriptedTracerName[ 0 ] != '\0' ) ? szScriptedTracerName : GetTracerType() ) : NULL,
 							 ( pFiringWeapon != NULL ) ? pFiringWeapon->entindex() : 0 );
 	}
 #endif
@@ -2241,11 +2344,14 @@ void CBaseEntity::FireBullets( const FireBulletsInfo_t &info )
 #ifdef GAME_DLL
 	ApplyMultiDamage();
 
-	if ( IsPlayer() && flCumulativeDamage > 0.0f )
+	if ( hSelf.Get() != NULL && IsPlayer() && flCumulativeDamage > 0.0f )
 	{
 		CBasePlayer *pPlayer = static_cast< CBasePlayer * >( this );
-		CTakeDamageInfo dmgInfo( this, pAttacker, flCumulativeDamage, nDamageType );
-		gamestats->Event_WeaponHit( pPlayer, info.m_bPrimaryAttack, pPlayer->GetActiveWeapon()->GetClassname(), dmgInfo );
+		if ( CBaseCombatWeapon *pWeapon = pPlayer->GetActiveWeapon() )
+		{
+			CTakeDamageInfo dmgInfo( this, hAttacker.Get(), flCumulativeDamage, nDamageType );
+			gamestats->Event_WeaponHit( pPlayer, info.m_bPrimaryAttack, pWeapon->GetClassname(), dmgInfo );
+		}
 	}
 
 #if defined( LUA_SDK ) && !defined( CLIENT_DLL )
@@ -2450,9 +2556,9 @@ void CBaseEntity::MakeTracer( const Vector &vecTracerSrc, const trace_t &tr, int
 	// clients; this is the local shooter's half of the same contract.
 	const char *pszTracerName = GetTracerType();
 
-	if ( s_szHL2SB_ShotTracerName[ 0 ] != '\0' )
+	if ( HL2SB_HasShotTracerName() )
 	{
-		pszTracerName = s_szHL2SB_ShotTracerName;
+		pszTracerName = CScopedBulletTracer::current->name;
 	}
 
 	// HL2SB diagnostic: per-shot, unbounded InfoMsg (NOT WarnOnce -- in the
@@ -2470,18 +2576,15 @@ void CBaseEntity::MakeTracer( const Vector &vecTracerSrc, const trace_t &tr, int
 #endif
 		iTracerType,
 		( pszTracerName != NULL ) ? pszTracerName : "(null)",
-		s_szHL2SB_ShotTracerName,
+		HL2SB_HasShotTracerName() ? CScopedBulletTracer::current->name : "",
 		( GetTracerType() != NULL ) ? GetTracerType() : "(null)" );
 
-	// HL2SB (2026-09-23): tracers are OPT-IN.  An empty name means the shot
-	// declared no tracer (bullet.TracerName unset and no weapon TracerType) and
-	// the default ammo-style tracer draws nothing - only weapons that ask
-	// (cf_beast TracerName="Tracer", weapon_nyangun, ...) get tracer visuals.
-	// The InfoMsg above still logs the call with name='' so the skip stays
-	// observable in ds_debug.log.
+	// Native NPC and map-entity shots fall back to the ammo's tracer style.
 	if ( pszTracerName == NULL || pszTracerName[0] == '\0' )
 	{
-		return;
+		if ( !HL2SB_UseDefaultShotTracer() )
+			return;
+		pszTracerName = NULL; // UTIL_Tracer selects the stock effect for NULL.
 	}
 
 	// HL2SB GMod compat: an explicit tracer name is a request to draw THAT

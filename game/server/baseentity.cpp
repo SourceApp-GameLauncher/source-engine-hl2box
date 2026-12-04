@@ -285,12 +285,17 @@ extern bool HL2SB_HasCustomCollisionCheck( CBaseEntity *entity );
 static void SendProxy_CustomCollisionCheck(const SendProp *, const void *entity, const void *, DVariant *out, int, int) {
 	out->m_Int = HL2SB_HasCustomCollisionCheck((CBaseEntity *)entity) ? 1 : 0;
 }
+extern int HL2SB_GetCreationID(CBaseEntity *entity);
+static void SendProxy_CreationID(const SendProp *, const void *entity, const void *, DVariant *out, int, int) {
+	out->m_Int = HL2SB_GetCreationID((CBaseEntity *)entity);
+}
 #endif
 
 // This table encodes the CBaseEntity data.
 IMPLEMENT_SERVERCLASS_ST_NOBASE( CBaseEntity, DT_BaseEntity )
 #ifdef LUA_SDK
 	SendPropInt("m_bLuaCustomCollisionCheck", 0, sizeof(int), 1, SPROP_UNSIGNED, SendProxy_CustomCollisionCheck),
+	SendPropInt("m_iCreationID", 0, sizeof(int), 24, SPROP_UNSIGNED, SendProxy_CreationID),
 	SendPropArray3(SENDINFO_ARRAY3(m_GMOD_bool), SendPropInt(SENDINFO_ARRAY(m_GMOD_bool), 1, SPROP_UNSIGNED)),
 	SendPropArray3(SENDINFO_ARRAY3(m_GMOD_float), SendPropFloat(SENDINFO_ARRAY(m_GMOD_float), 0, SPROP_NOSCALE)),
 	SendPropArray3(SENDINFO_ARRAY3(m_GMOD_int), SendPropInt(SENDINFO_ARRAY(m_GMOD_int), 32, 0)),
@@ -328,6 +333,10 @@ IMPLEMENT_SERVERCLASS_ST_NOBASE( CBaseEntity, DT_BaseEntity )
 	// keyvalue lands server-side only (DEFINE_KEYFIELD above), so without
 	// this prop the client copy would always answer 0.
 	SendPropInt		(SENDINFO(m_spawnflags),	32, SPROP_UNSIGNED),
+	// Reference behavior: GMod networks m_iHealth and m_iMaxHealth on all
+	// entities in DT_BaseEntity rather than only DT_BasePlayer.
+	SendPropInt		(SENDINFO(m_iHealth),		-1, SPROP_VARINT | SPROP_CHANGES_OFTEN ),
+	SendPropInt		(SENDINFO(m_iMaxHealth),	-1, 0 ),
 	SendPropInt		(SENDINFO(m_CollisionGroup), 5, SPROP_UNSIGNED),
 	SendPropFloat	(SENDINFO(m_flElasticity), 0, SPROP_COORD),
 	SendPropFloat	(SENDINFO(m_flShadowCastDistance), 12, SPROP_UNSIGNED ),
@@ -429,6 +438,8 @@ CBaseEntity::CBaseEntity( bool bServerOnly )
 	m_flShadowCastDistance = m_flDesiredShadowCastDistance = 0;
 	SetRenderColor( 255, 255, 255, 255 );
 	m_iTeamNum = m_iInitialTeamNum = TEAM_UNASSIGNED;
+	m_iHealth = 0;
+	m_iMaxHealth = 0;
 	m_nLastThinkTick = gpGlobals->tickcount;
 	m_nSimulationTick = -1;
 	SetIdentityMatrix( m_rgflCoordinateFrame );
@@ -535,6 +546,8 @@ CBaseEntity::~CBaseEntity( )
 	}
 
 #if defined( LUA_SDK )
+	extern void HL2SB_EntityClearAngleCallbacks( CBaseEntity *entity );
+	HL2SB_EntityClearAngleCallbacks( this );
 	lua_unref( L, m_nTableReference );
 	// HL2SB: the released slot becomes a tombstone NUMBER until the registry
 	// reuses it - a resurrected or pooled successor must not inherit it.
@@ -1488,8 +1501,9 @@ int CBaseEntity::OnTakeDamage( const CTakeDamageInfo &info )
 		}
 		else
 		{
-			if ( info.GetInflictor() && (GetMoveType() == MOVETYPE_WALK || GetMoveType() == MOVETYPE_STEP) && 
-				!info.GetAttacker()->IsSolidFlagSet(FSOLID_TRIGGER) )
+			CBaseEntity *pAttacker = info.GetAttacker();
+			if ( info.GetInflictor() && (GetMoveType() == MOVETYPE_WALK || GetMoveType() == MOVETYPE_STEP) &&
+				( !pAttacker || !pAttacker->IsSolidFlagSet( FSOLID_TRIGGER ) ) )
 			{
 				Vector vecDir, vecInflictorCentroid;
 				vecDir = WorldSpaceCenter( );
@@ -1593,24 +1607,54 @@ void CBaseEntity::TakeDamage( const CTakeDamageInfo &inputInfo )
 		// applied and returning true blocks the whole event; PostEntityTakeDamage
 		// runs afterwards and reports the result of the damage handler.
 
-		BEGIN_LUA_CALL_HOOK( "EntityTakeDamage" );
-			lua_pushentity( L, this );
+		const EHANDLE hTarget( this );
+		if ( L != NULL && hTarget.Get() == this && lua_checkstack( L, 32 ) )
+		{
+			const bool bHadAttacker = info.GetAttacker() != NULL;
+			const bool bHadInflictor = info.GetInflictor() != NULL;
+			// Keep the mutable userdata below the protected call so nested damage
+			// gets its own copy and we can apply all edits before OnTakeDamage.
 			lua_pushdamageinfo( L, info );
-		END_LUA_CALL_HOOK( 2, 1 );
+			const int damageIndex = lua_gettop( L );
+			BEGIN_LUA_CALL_HOOK( "EntityTakeDamage" );
+				lua_pushentity( L, this );
+				lua_pushvalue( L, damageIndex );
+			END_LUA_CALL_HOOK( 2, 1 );
 
-		bool bBlocked = ( lua_toboolean( L, -1 ) != 0 );
-		lua_pop( L, 1 );
+			const bool bBlocked = lua_isboolean( L, -1 ) && lua_toboolean( L, -1 );
+			info = lua_todamageinfo( L, damageIndex );
+			lua_pop( L, 2 );
 
-		if ( bBlocked )
-			return;
+			if ( bBlocked || hTarget.Get() != this || IsMarkedForDeletion() )
+				return;
+
+			// Native damage handlers can assume that a source is present. Attribute
+			// sources cleared by Lua or deleted during the hook to the world.
+			const bool bLostAttacker = bHadAttacker && !info.GetAttacker();
+			const bool bLostInflictor = bHadInflictor && !info.GetInflictor();
+			if ( bLostAttacker || bLostInflictor )
+			{
+				CBaseEntity *pWorld = GetWorldEntity();
+				if ( !pWorld || pWorld->IsMarkedForDeletion() )
+					return;
+
+				if ( bLostAttacker )
+					info.SetAttacker( pWorld );
+				if ( bLostInflictor )
+					info.SetInflictor( pWorld );
+			}
+		}
 
 		const int iDamageResult = OnTakeDamage( info );
 
-		BEGIN_LUA_CALL_HOOK( "PostEntityTakeDamage" );
-			lua_pushentity( L, this );
-			lua_pushdamageinfo( L, info );
-			lua_pushboolean( L, iDamageResult != 0 );
-		END_LUA_CALL_HOOK( 3, 0 );
+		if ( L != NULL && hTarget.Get() == this && lua_checkstack( L, 32 ) )
+		{
+			BEGIN_LUA_CALL_HOOK( "PostEntityTakeDamage" );
+				lua_pushentity( L, this );
+				lua_pushdamageinfo( L, info );
+				lua_pushboolean( L, iDamageResult != 0 );
+			END_LUA_CALL_HOOK( 3, 0 );
+		}
 #else
 		OnTakeDamage( info );
 #endif
@@ -6263,6 +6307,10 @@ void CBaseEntity::SetAbsAngles( const QAngle& absAngles )
 	{
 		m_angRotation = angNewRotation;
 		SetSimulationTime( gpGlobals->curtime );
+#if defined( LUA_SDK )
+		extern void HL2SB_EntityOnAngleChange( CBaseEntity *entity );
+		HL2SB_EntityOnAngleChange( this );
+#endif
 	}
 }
 
@@ -6908,13 +6956,11 @@ void CBaseEntity::InputAddOutput( inputdata_t &inputdata )
 	if ( sChar )
 	{
 		*sChar = '\0';
-		// Now replace all the :'s in the string with ,'s.
-		// Has to be done this way because Hammer doesn't allow ,'s inside parameters.
-		char *sColon = strchr( sChar+1, ':' );
-		while ( sColon )
+		// Match Hammer's ESC separator so a literal comma survives in the parameter.
+		for ( char *pField = sChar + 1; *pField; ++pField )
 		{
-			*sColon = ',';
-			sColon = strchr( sChar+1, ':' );
+			if ( *pField == ':' )
+				*pField = '\x1B';
 		}
 		KeyValue( sOutputName, sChar+1 );
 	}

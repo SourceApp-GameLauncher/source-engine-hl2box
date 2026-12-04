@@ -15,7 +15,6 @@
 #include "model_types.h"	// HL2SB: STUDIO_RENDER, the default of Entity:DrawModel()
 #include "c_baseanimating.h"
 #include "clientleafsystem.h"
-#include "basescripted.h"
 #include "c_fire_smoke.h"	// HL2SB: Entity:IsOnFire (C_EntityFlame = the networked flame)
 #include "view.h"			// HL2SB: MainViewOrigin/MainViewAngles (GUIMousePressed ray)
 #include "view_scene.h"		// HL2SB: CViewSetup (the picking ray uses the live FOV)
@@ -37,6 +36,16 @@ static int CBaseEntity_SpawnClientEntity (lua_State *L) {
 
 static int CBaseEntity_Interp_HierarchyUpdateInterpolationAmounts (lua_State *L) {
   luaL_checkentity(L, 1)->Interp_HierarchyUpdateInterpolationAmounts();
+  return 0;
+}
+
+static int CBaseEntity_CreateShadow (lua_State *L) {
+  luaL_checkentity(L, 1)->CreateShadow();
+  return 0;
+}
+
+static int CBaseEntity_DestroyShadow (lua_State *L) {
+  luaL_checkentity(L, 1)->DestroyShadow();
   return 0;
 }
 
@@ -95,18 +104,6 @@ static int CBaseEntity_Release (lua_State *L) {
   return 0;
 }
 
-static int CBaseEntity_GetRenderOrigin (lua_State *L) {
-  Vector v = luaL_checkentity(L, 1)->GetRenderOrigin();
-  lua_pushvector(L, v);
-  return 1;
-}
-
-static int CBaseEntity_GetRenderAngles (lua_State *L) {
-  QAngle v = luaL_checkentity(L, 1)->GetRenderAngles();
-  lua_pushangle(L, v);
-  return 1;
-}
-
 static int CBaseEntity_GetObserverCamOrigin (lua_State *L) {
   Vector v = luaL_checkentity(L, 1)->GetObserverCamOrigin();
   lua_pushvector(L, v);
@@ -128,30 +125,17 @@ static int CBaseEntity_UsesFullFrameBufferTexture (lua_State *L) {
   return 1;
 }
 
-static int CBaseEntity_DrawModel (lua_State *L) {
+int HL2SB_LuaDrawEntityModel (lua_State *L) {
   C_BaseEntity *pEntity = luaL_checkentity(L, 1);
-  int nFlags = luaL_optint(L, 2, STUDIO_RENDER);
-
-  // GMod Entity:DrawModel is a direct native model draw for every entity.
-  // Scripted ENT:Draw and RenderOverride callbacks are dispatched by the
-  // renderer through CBaseScripted::DrawModel, not by this Lua binding.
-
-  // Studio drawing cannot consume a brush or sprite model header.
-  const model_t *pModel = pEntity->GetModel();
-  if ( pModel == NULL || modelinfo->GetModelType( pModel ) != mod_studio )
-  {
-    lua_pushinteger( L, 0 );
-    return 1;
+  const int nFlags = luaL_optint(L, 2, STUDIO_RENDER);
+  if (pEntity->entindex() == 0) {
+    luasrc_LuaErrorMsg("Trying to call DrawModel on the world entity, this will not work.\n");
+    return 0;
   }
 
-  int nResult = 0;
-  C_BaseAnimating *pAnim = dynamic_cast<C_BaseAnimating *>(pEntity);
-  if (pAnim != NULL)
-    nResult = pAnim->InternalDrawModel(nFlags);
-  else
-    nResult = pEntity->DrawModel(nFlags);
-
-  lua_pushinteger(L, nResult);
+  // The renderable decides how to draw, including model-less scripted entities.
+  IClientRenderable *pRenderable = pEntity->GetClientRenderable();
+  lua_pushinteger(L, pRenderable ? pRenderable->DrawModel(nFlags) : 0);
   return 1;
 }
 
@@ -326,6 +310,14 @@ static int CBaseEntity_StopParticlesInvolving (lua_State *L) {
   return 0;
 }
 
+static int CBaseEntity_StopParticlesNamed (lua_State *L) {
+  CBaseEntity *pEnt = luaL_checkentity(L, 1);
+  const char *pszName = luaL_checkstring(L, 2);
+  const bool bForceRemove = lua_isboolean(L, 3) && lua_toboolean(L, 3);
+  pEnt->ParticleProp()->StopParticlesNamed(pszName, bForceRemove);
+  return 0;
+}
+
 // HL2SB GMod compat: Entity:PrintMessage( type, message ) -- client realm.
 // GMod prints locally, routed per the HUD_PRINT_* type (chat, center,
 // console, notify).  The HUD routing lives with the chat panels and the
@@ -381,12 +373,9 @@ static int CBaseEntity_IsWorld (lua_State *L) {
 }
 
 static int CBaseEntity_IsOnFire (lua_State *L) {
-  C_BaseEntity *pEntity = luaL_checkentity( L, 1 );
-  bool bOnFire = ( pEntity->GetFlags() & FL_ONFIRE ) != 0;
-  if ( !bOnFire )
-  {
-    bOnFire = ( dynamic_cast< C_EntityFlame * >( pEntity->GetEffectEntity() ) != NULL );
-  }
+  C_BaseEntity *pEntity = lua_toentity( L, 1 );
+  const bool bOnFire = pEntity && ( ( pEntity->GetFlags() & FL_ONFIRE ) != 0 ||
+    dynamic_cast< C_EntityFlame * >( pEntity->GetEffectEntity() ) != NULL );
   lua_pushboolean( L, bOnFire );
   return 1;
 }
@@ -406,13 +395,13 @@ static const luaL_Reg CBaseEntitymeta[] = {
   {"DontRecordInTools", CBaseEntity_DontRecordInTools},
   {"ShouldRecordInTools", CBaseEntity_ShouldRecordInTools},
   {"Release", CBaseEntity_Release},
-  {"GetRenderOrigin", CBaseEntity_GetRenderOrigin},
-  {"GetRenderAngles", CBaseEntity_GetRenderAngles},
   {"GetObserverCamOrigin", CBaseEntity_GetObserverCamOrigin},
   {"IsTwoPass", CBaseEntity_IsTwoPass},
   {"UsesPowerOfTwoFrameBufferTexture", CBaseEntity_UsesPowerOfTwoFrameBufferTexture},
   {"UsesFullFrameBufferTexture", CBaseEntity_UsesFullFrameBufferTexture},
-  {"DrawModel", CBaseEntity_DrawModel},
+  {"DrawModel", HL2SB_LuaDrawEntityModel},
+  {"CreateShadow", CBaseEntity_CreateShadow},
+  {"DestroyShadow", CBaseEntity_DestroyShadow},
   {"SetRenderBounds", CBaseEntity_SetRenderBounds},
   {"SetParentPhysNum", CBaseEntity_SetParentPhysNum},
   {"SetRenderBoundsWS", CBaseEntity_SetRenderBoundsWS},
@@ -428,6 +417,7 @@ static const luaL_Reg CBaseEntitymeta[] = {
   // into the same table.
   {"CreateParticleEffect", CBaseEntity_CreateParticleEffect},
   {"StopParticlesInvolving", CBaseEntity_StopParticlesInvolving},
+  {"StopParticlesNamed", CBaseEntity_StopParticlesNamed},
   // HL2SB: GMod publishes these two on the CLIENT entity metatable too --
   // Entity:HasSpawnFlags/GetSpawnFlags are shared.  lua_run.lua's Initialize
   // calls self:HasSpawnFlags on the client copy of the entity and died with

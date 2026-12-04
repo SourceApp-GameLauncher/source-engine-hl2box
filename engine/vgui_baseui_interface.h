@@ -8,6 +8,9 @@
 #ifndef VGUI_BASEUI_INTERFACE_H
 #define VGUI_BASEUI_INTERFACE_H
 
+void HL2SB_SetMapLoadingServerDetails( const char *name, const char *map, int maxPlayers );
+bool HL2SB_IsMapLoadingBrowserActive();
+
 #ifdef _WIN32
 #pragma once
 #endif
@@ -32,6 +35,11 @@ struct InputEvent_t;
 //-----------------------------------------------------------------------------
 extern IMatSystemSurface *g_pMatSystemSurface;
 
+#ifndef SWDS
+bool HL2SB_UseStartupScreen();
+void HL2SB_DrawStartupProgress( int percent, const wchar_t *status );
+#endif
+
 // enumeration of level loading progress bar spots
 enum LevelLoadingProgress_e
 {
@@ -54,9 +62,13 @@ enum LevelLoadingProgress_e
 	PROGRESS_PROCESSSERVERINFO,
 	PROGRESS_PROCESSSTRINGTABLE,
 	PROGRESS_SIGNONNEW,
+	PROGRESS_CLIENTLOADMAP,
+	PROGRESS_SERVERCACHE,
 	PROGRESS_SENDCLIENTINFO,
 	PROGRESS_SENDSIGNONDATA,
 	PROGRESS_SIGNONSPAWN,
+	PROGRESS_CLIENTLUA_STARTUP,
+	PROGRESS_CLIENTLUA_STARTED,
 	PROGRESS_FULLYCONNECTED,
 	PROGRESS_READYTOPLAY,
 	PROGRESS_HIGHESTITEM,	// must be last item in list

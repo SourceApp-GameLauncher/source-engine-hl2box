@@ -918,6 +918,10 @@ bool CGame::CreateGameWindow( void )
 		Q_strncpy( windowName, "HALF-LIFE 2", sizeof(windowName) );
 	}
 
+#if defined( _WIN32 ) && !defined( PLATFORM_64BITS )
+	V_strcat( windowName, " (32-bit)", sizeof( windowName ) );
+#endif
+
 	if ( IsOpenGL() )
 	{
 #ifdef TOGLES
@@ -1104,8 +1108,11 @@ void CGame::DestroyGameWindow()
 		}
 
 #if !defined( _X360 )
-		unicode->UnregisterClassW( CLASSNAME, m_hInstance );
-		UnloadUnicode();
+		if ( unicode )
+		{
+			unicode->UnregisterClassW( CLASSNAME, m_hInstance );
+			UnloadUnicode();
+		}
 #else
 		UnregisterClass( CLASSNAME, m_hInstance );
 #endif

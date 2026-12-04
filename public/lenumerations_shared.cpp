@@ -28,6 +28,9 @@
 #include "baseentity_shared.h"
 // HL2SB: IN_* for _E.INPUT.
 #include "in_buttons.h"
+#include "physics_shared.h"
+#include "shake.h"
+#include "soundflags.h"
 
 void HL2SB_RegisterLegacyGlobalEnums( lua_State *L )
 {
@@ -400,6 +403,9 @@ void HL2SB_RegisterLegacyGlobalEnums( lua_State *L )
         { "COLLISION_GROUP_NPC_SCRIPTED", COLLISION_GROUP_NPC_SCRIPTED },
         { "COLLISION_GROUP_WORLD", 20 }, { "LAST_SHARED_COLLISION_GROUP", 21 },
         { "COLLISION_GROUP_LAST", 21 }, { "COLLISION_GROUP_HL2_SPIT", HL2COLLISION_GROUP_SPIT },
+        { "FVPHYSICS_PLAYER_HELD", FVPHYSICS_PLAYER_HELD },
+        { "FVPHYSICS_NO_PLAYER_PICKUP", FVPHYSICS_NO_PLAYER_PICKUP },
+        { "FVPHYSICS_WAS_THROWN", FVPHYSICS_WAS_THROWN },
         { "CONTENTS_TEAM3", 1024 }, { "CONTENTS_TEAM4", 512 },
         { "LAST_VISIBLE_CONTENTS", LAST_VISIBLE_CONTENTS }, { "ALL_VISIBLE_CONTENTS", ALL_VISIBLE_CONTENTS },
         { "PLAYER_IDLE", 0 }, { "PLAYER_WALK", 1 }, { "PLAYER_JUMP", 2 },
@@ -503,6 +509,22 @@ void HL2SB_RegisterLegacyGlobalEnums( lua_State *L )
 LUALIB_API int luaopen_SharedEnumerations( lua_State *L )
 {
     HL2SB_RegisterLegacyGlobalEnums( L );
+
+    lua_pushinteger( L, SND_SHOULDPAUSE );
+    lua_setglobal( L, "SND_SHOULDPAUSE" );
+
+    lua_createtable( L, 0, 5 );
+    lua_pushinteger( L, FFADE_IN );
+    lua_setfield( L, -2, "IN" );
+    lua_pushinteger( L, FFADE_OUT );
+    lua_setfield( L, -2, "OUT" );
+    lua_pushinteger( L, FFADE_MODULATE );
+    lua_setfield( L, -2, "MODULATE" );
+    lua_pushinteger( L, FFADE_STAYOUT );
+    lua_setfield( L, -2, "STAYOUT" );
+    lua_pushinteger( L, FFADE_PURGE );
+    lua_setfield( L, -2, "PURGE" );
+    lua_setglobal( L, "SCREENFADE" );
 
     // Keep the alternate render spellings exposed by previous game content.
     lua_getglobal( L, "RENDERGROUP_BOTH" );

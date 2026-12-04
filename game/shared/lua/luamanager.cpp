@@ -946,6 +946,8 @@ void luasrc_init_gameui (void) {
     lua_pop( LGameUI, 1 );
   extern void HL2SB_InstallMenuUtilBindings( lua_State *state );
   HL2SB_InstallMenuUtilBindings( LGameUI );
+  extern void HL2SB_RegisterAchievements( lua_State *state, bool menu );
+  HL2SB_RegisterAchievements( LGameUI, true );
 
   if ( luasrc_dofile( LGameUI, LUA_PATH_EXTENSIONS "/client/globals.lua" ) != 0 )
     luasrc_LuaWarnMsgF( "HL2SB: menu client globals failed to load\n" );
@@ -964,7 +966,6 @@ void luasrc_init_gameui (void) {
     LUA_PATH_MODULES "/concommand.lua",   // concommand.Create
     LUA_PATH_EXTENSIONS "/util.lua",
     LUA_ROOT "/includes/util/sql.lua",
-    LUA_PATH_MODULES "/language.lua",
     // HL2SB: the reference menu init requires the draw module; DNumberScratch
     // (inside every DNumSlider) paints itself with draw.RoundedBoxEx.
     LUA_PATH_MODULES "/draw.lua",
@@ -982,6 +983,9 @@ void luasrc_init_gameui (void) {
   // The util extension installs its own binary module query while loading.
   HL2SB_InstallBinaryModuleQuery( LGameUI );
 #endif
+
+  extern void HL2SB_InstallMenuLanguageRefresh( lua_State *state );
+  HL2SB_InstallMenuLanguageRefresh( LGameUI );
 
   extern void HL2SB_MenuInstallTimer( lua_State *state );
   HL2SB_MenuInstallTimer( LGameUI );
@@ -1038,8 +1042,6 @@ void luasrc_init_gameui (void) {
     luasrc_LuaWarnMsgF("HL2SB: menu realm: default skin failed to load\n");
   if (luasrc_dofile(LGameUI, LUA_ROOT "/includes/vgui_base.lua") != 0)
     luasrc_LuaWarnMsgF("HL2SB: menu realm: VGUI control library failed to load\n");
-  if (luasrc_dofile(LGameUI, LUA_ROOT "/menu/crosshair_setup.lua") != 0)
-    luasrc_LuaWarnMsgF("HL2SB: menu realm: crosshair setup failed to load\n");
 
   // NOTE: the derma stack above is exactly the set the reference menu loader
   // pulls (panel extension, derma core, default skin, control library).  An
@@ -1178,14 +1180,6 @@ static ConVar lua_showerrors_cl( "lua_showerrors_cl", "1", FCVAR_ARCHIVE | FCVAR
 #else
 static ConVar lua_showerrors_sv( "lua_showerrors_sv", "1", FCVAR_ARCHIVE,
 	"Show Serverside Lua errors in the console (GMod-parity name)" );
-#endif
-
-#ifdef CLIENT_DLL
-// HL2SB: GMod's multicore experiment toggle is client-side there too.
-// No behaviour is wired behind it in this fork yet; registered so addons
-// that read it get GMod's default ("0") instead of nil.
-static ConVar gmod_mcore_test( "gmod_mcore_test", "0", FCVAR_ARCHIVE,
-	"Toggles multicore processing experiments (compatibility stub)." );
 #endif
 
 static const char *s_pszLuaLogFile = "hl2sb_lua.log";
@@ -1767,7 +1761,10 @@ void luasrc_shutdown (void) {
   ResetTriggerFactoryDatabase();
 #endif
   ResetEntityFactoryDatabase();
+#ifndef CLIENT_DLL
+  // The client clears its shared scripted entity and weapon factories above.
   ResetWeaponFactoryDatabase();
+#endif
 
   ShutdownLuaGameEventHandler(L);
 
@@ -2993,8 +2990,7 @@ LUA_API void luasrc_dofolder (lua_State *L, const char *path)
 	const int nTop = lua_gettop( L );
 	const bool moduleFolder = Q_stristr( path, "/includes/modules" ) != NULL;
 #ifdef CLIENT_DLL
-	const bool sourceMenu = L == LGameUI && !Q_stricmp( path, LUA_PATH_GAMEUI )
-		&& CommandLine()->HasParm( "-mainmenusource" );
+	const bool gameUIMenuFolder = L == LGameUI && !Q_stricmp( path, LUA_PATH_GAMEUI );
 #endif
     if ( moduleFolder && HL2SB_LoadBootstrapModule( L, LUA_ROOT "/includes/util.lua", "util.lua" ) != 0 )
         ++nFailed;
@@ -3060,8 +3056,9 @@ LUA_API void luasrc_dofolder (lua_State *L, const char *path)
 	while ( fn )
 	{
 #ifdef CLIENT_DLL
-		// Keep the menu realm active without starting its HTML front end.
-		if ( sourceMenu && !Q_stricmp( fn, "zz_gmod_original_menu.lua" ) )
+		// Older content installs may still have these retired menu entry points.
+		if ( gameUIMenuFolder && ( !Q_stricmp( fn, "zz_gmod_original_menu.lua" ) ||
+			!Q_stricmp( fn, "hl2sb_menu_entry.lua" ) ) )
 		{
 			fn = g_pFullFileSystem->FindNext( fh );
 			continue;
@@ -4745,10 +4742,10 @@ bool luasrc_LoadGamemode (const char *gamemode) {
 	    lua_pop(L, 1);
 		lua_pushstring(L, LUA_BASE_GAMEMODE);
 	  }
-	  luasrc_pcall(L, 3, 0, 0);
+	  const bool registered = luasrc_pcall(L, 3, 0, 0) == 0;
 	  lua_pushnil(L);
 	  lua_setglobal(L, "GM");
-	  return true;
+	  return registered;
 	}
 	else
 	{
@@ -5288,8 +5285,6 @@ static ConVar cl_steamoverlay_pos( "cl_steamoverlay_pos", "1", FCVAR_ARCHIVE,
 	"Corner in which Steam notifications appear (0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right). No overlay in this build; registered for compatibility" );
 static ConVar gmod_delete_temp_files( "gmod_delete_temp_files", "1", FCVAR_ARCHIVE,
 	"Delete temporary files downloaded from servers such as sprays." );
-static ConVar gmod_unload_test( "gmod_unload_test", "0", FCVAR_ARCHIVE,
-	"Unload materials and models on disconnect. Unstable. Use at your own risk." );
 #else
 static ConVar gmod_sneak_attack( "gmod_sneak_attack", "1", FCVAR_REPLICATED,
 	"If set to 0 disables HL2's sneak attack, where headshotting NPCs that have not seen the player is an instant kill" );

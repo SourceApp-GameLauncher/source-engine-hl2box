@@ -124,6 +124,7 @@ $Project "Client (HL2SB)"
 		// HL2SB_MenuDumpLayout (the layout pass that realm never runs).
 		$File "lua/lua_gameui_menu.cpp"
 		$File "lua/lua_client_services.cpp"
+		$File "lua/lua_achievements.cpp"
 		$File "lua/lua_workshop_info.cpp"
 		
 		$File "$SRCDIR/game/shared/lua/lsrcinit.cpp"
@@ -217,7 +218,6 @@ $Project "Client (HL2SB)"
 
 	$Folder "Gunmod"
 	{
-		$File "$SRCDIR/game/shared/hl2sb/weapon_toolgun.cpp"
 		$File "gunmod/c_grenade_stickybomb.cpp"
 		$File "menu/neofetch.cpp"
 	}

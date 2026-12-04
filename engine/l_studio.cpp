@@ -40,8 +40,10 @@
 #include "materialsystem/materialsystem_config.h"
 #include "materialsystem/itexture.h"
 #include "IHammer.h"
-#if defined( _WIN32 ) && !defined( _X360 )
+#if defined( _WIN32 ) && !defined( _X360 ) && !defined( _M_ARM64 )
 #include <xmmintrin.h>
+#elif defined( _M_ARM64 )
+#include <intrin.h>
 #endif
 #include "staticpropmgr.h"
 #include "materialsystem/hardwaretexels.h"
@@ -2212,8 +2214,8 @@ void CModelRender::DrawModelExecute( const DrawModelState_t &state, const ModelR
 	info.m_Lod = state.m_lod;
 	info.m_pColorMeshes = pColorMeshes;
 
-	// Don't do decals if shadow depth mapping...
-	info.m_Decals = ( bShadowDepth || bSSAODepth ) ? STUDIORENDER_DECAL_INVALID : state.m_decals;
+	const bool bSkipDecals = bShadowDepth || bSSAODepth || ( pInfo.flags & STUDIO_SKIP_DECALS ) != 0;
+	info.m_Decals = bSkipDecals ? STUDIORENDER_DECAL_INVALID : state.m_decals;
 
 	// Get perf stats if we are going to use them.
 	int overlayVal = r_drawmodelstatsoverlay.GetInt();

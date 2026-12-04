@@ -15,6 +15,7 @@
 #include "lauxlib.h"
 #include "lsql.h"
 #include "activitylist.h"
+#include "model_types.h"
 
 // HL2SB: game.AddParticles() below drives the particle system manager directly.
 #include "particles/particles.h"
@@ -36,6 +37,10 @@ extern CSteamGameServerAPIContext *steamgameserverapicontext;
 // a Vector-declared variable, a 0..255 Color otherwise) and the vector/color
 // accessors it and sent_ball need.
 #include "luamanager.h"
+#ifndef CLIENT_DLL
+#include "lua_saverestore.h"
+#include "multiplay_gamerules.h"
+#endif
 
 // First Person Body reads this setting in its shadow update.
 static ConVar cl_drawownshadow("cl_drawownshadow", "0", FCVAR_ARCHIVE, "Render the local player's shadow");
@@ -60,6 +65,7 @@ static ConVar cl_drawownshadow("cl_drawownshadow", "0", FCVAR_ARCHIVE, "Render t
 // (HULL_* / SCHED_*) that GMod publishes and scripted SNPCs (npc_scp173) use.
 #include "ai_default.h"			// SCHED_* enum
 #include "ai_hull.h"			// Hull_t (HULL_*)
+#include "soundent.h"
 #include "util.h"				// HL2SB_NWResyncClient: UTIL_EntityByIndex
 // HL2SB (mc_swep audit B2): resource.AddFile queues client downloads by
 // writing into the engine's "downloadables" string table.  Relative includes
@@ -860,6 +866,9 @@ static const luaL_Reg luasrclibs[] = {
   // Commit, LastError -- is Lua in lua/includes/util/sql.lua, which
   // includes/init.lua loads right after util.lua, so this must open first.
   {"sql", luaopen_Sql},
+#ifndef CLIENT_DLL
+  {"SaveRestore", luaopen_SaveRestore},
+#endif
   // HL2SB: ported from Experiment: Source.  `Entities` is merged onto the same
   // global table as the Team Sandbox era `ents` (Create/GetByIndex).
   {LUA_ENTITIESLIBNAME, luaopen_Entities},
@@ -1507,6 +1516,27 @@ static int lua_game_AddParticles (lua_State *L) {
 // non-empty level name seen and fall back to it whenever the live source is
 // empty, so the name observed through Lua stays stable across the shutdown.
 static char s_szLuaLastMap[MAX_PATH] = "";
+
+#ifndef CLIENT_DLL
+static int lua_game_GetMapNext( lua_State *L )
+{
+  CMultiplayRules *rules = dynamic_cast<CMultiplayRules *>( GameRules() );
+  if ( !rules )
+    return 0;
+
+  char map[MAX_MAP_NAME];
+  rules->GetNextLevelName( map, sizeof( map ) );
+  lua_pushstring( L, map );
+  return 1;
+}
+
+static int lua_game_LoadNextMap( lua_State *L )
+{
+  if ( CMultiplayRules *rules = dynamic_cast<CMultiplayRules *>( GameRules() ) )
+    rules->ChangeLevel();
+  return 0;
+}
+#endif
 
 static int lua_game_GetMap (lua_State *L) {
   // The realms disagree on where the map name lives: the client has
@@ -3506,6 +3536,7 @@ int lua_IsConCommandBlocked (lua_State *L) {
     "logaddress_add",
     "log",
     "askconnect_accept",
+    "envmap",
     "lightprobe",
     "buildcubemaps",
     "gameui_show_dialog",
@@ -5127,6 +5158,8 @@ LUALIB_API void luasrc_openlibs (lua_State *L) {
     lua_pushcfunction( L, lua_game_GetAmmoMax );   lua_setfield( L, -2, "GetAmmoMax" );
     lua_pushcfunction( L, lua_game_GetTimeScale ); lua_setfield( L, -2, "GetTimeScale" );
 #ifndef CLIENT_DLL
+    lua_pushcfunction( L, lua_game_GetMapNext ); lua_setfield( L, -2, "GetMapNext" );
+    lua_pushcfunction( L, lua_game_LoadNextMap ); lua_setfield( L, -2, "LoadNextMap" );
     lua_pushcfunction( L, lua_game_SetTimeScale ); lua_setfield( L, -2, "SetTimeScale" );
 #endif
     lua_pushcfunction( L, HL2SB_LuaGameCleanUpMap ); lua_setfield( L, -2, "CleanUpMap" );
@@ -5137,42 +5170,11 @@ LUALIB_API void luasrc_openlibs (lua_State *L) {
   lua_pop( L, 1 );
 
   //-----------------------------------------------------------------------------
-  // HL2SB: Source's StudioRender flags, exposed with the ENGINE's own values
-  // (public/model_types.h:16-18) rather than literals that could drift.
-  //
-  // modules/halo.lua:14 is
-  //     bit.bor( STUDIO_RENDER, STUDIO_SKIP_DECALS or 0 )
-  // and failed with "bad argument #1 to 'bor' (number expected, got nil)".
-  // STUDIO_SKIP_DECALS is genuinely not defined in this engine's model_types.h,
-  // and halo.lua already tolerates that with "or 0", so it is NOT faked here.
-  //-----------------------------------------------------------------------------
-  // Values from public/model_types.h:16-18.  The #ifndef fallbacks matter: the
-  // first version of this block was wrapped in #ifdef STUDIO_RENDER and the
-  // whole thing compiled OUT, because model_types.h is not in this translation
-  // unit's include chain -- so the flags were never pushed and modules/halo.lua
-  // kept failing with "bad argument #1 to 'bor' (number expected, got nil)".
-#ifndef STUDIO_RENDER
-#define STUDIO_RENDER 0x00000001
-#endif
-#ifndef STUDIO_VIEWXFORMATTACHMENTS
-#define STUDIO_VIEWXFORMATTACHMENTS 0x00000002
-#endif
-#ifndef STUDIO_DRAWTRANSLUCENTSUBMODELS
-#define STUDIO_DRAWTRANSLUCENTSUBMODELS 0x00000004
-#endif
-// HL2SB (2026-10-03): the shadow/depth draw flags that reference addons test
-// inside RenderOverride (First Person Body gates its projected-shadow copies
-// with bit.band on these); values from public/model_types.h:31,34.
-#ifndef STUDIO_SSAODEPTHTEXTURE
-#define STUDIO_SSAODEPTHTEXTURE 0x08000000
-#endif
-#ifndef STUDIO_SHADOWDEPTHTEXTURE
-#define STUDIO_SHADOWDEPTHTEXTURE 0x40000000
-#endif
-
+  // Native draw flags also used by Lua rendering passes, including halo masks.
   lua_pushinteger( L, STUDIO_RENDER );                   lua_setglobal( L, "STUDIO_RENDER" );
   lua_pushinteger( L, STUDIO_VIEWXFORMATTACHMENTS );     lua_setglobal( L, "STUDIO_VIEWXFORMATTACHMENTS" );
   lua_pushinteger( L, STUDIO_DRAWTRANSLUCENTSUBMODELS ); lua_setglobal( L, "STUDIO_DRAWTRANSLUCENTSUBMODELS" );
+  lua_pushinteger( L, STUDIO_SKIP_DECALS );              lua_setglobal( L, "STUDIO_SKIP_DECALS" );
   lua_pushinteger( L, STUDIO_SSAODEPTHTEXTURE );         lua_setglobal( L, "STUDIO_SSAODEPTHTEXTURE" );
   lua_pushinteger( L, STUDIO_SHADOWDEPTHTEXTURE );       lua_setglobal( L, "STUDIO_SHADOWDEPTHTEXTURE" );
 
@@ -5343,37 +5345,10 @@ LUALIB_API void luasrc_openlibs (lua_State *L) {
 
   HL2SB_RegisterConsoleGlobals( L );
 
-  /* HL2SB: GMod's `achievements` table, as a STUB.
-  **
-  ** GMod's achievements library lives in gamemodes/base/gamemode/cl_achievements.lua
-  ** and is not part of what was imported here, so the global was simply absent.
-  ** GMod's stock sent_ball names it in ENT:Use:
-  **     activator:SendLua( "achievements.EatBall()" )
-  **
-  ** NOTE: This stub does NOT fix that call, and nothing here claims it does:
-  ** Entity:SendLua is a no-op in this fork -- it warns once and returns
-  ** (lbaseentity_shared.cpp:2433-2441, "this engine has no client Lua-channel")
-  ** -- so the string is never evaluated on either realm and a missing
-  ** `achievements` table would never have thrown from this entity.  The
-  ** previous comment claimed a console error every time a ball was eaten; that
-  ** was wrong, and so is any "fixes the error path" claim.
-  **
-  ** It is kept because it is harmless and gives GMod scripts/addons that index
-  ** the global directly something to call, exactly as the `sql` stub above does.
-  ** It records nothing: there is no achievement store and no overlay to award
-  ** anything in.  Script may replace the whole table.
-  */
-  if ( luaL_loadstring( L,
-    "achievements = achievements or {}\n"
-    "setmetatable( achievements, { __index = function() return function() end end } )\n" ) == 0 )
-  {
-    lua_pcall( L, 0, 0, 0 );
-  }
-  else
-  {
-    luasrc_LuaWarnMsgF( "[HL2SB] lsrcinit: achievements stub failed to compile: %s\n", lua_tostring( L, -1 ) );
-    lua_pop( L, 1 );
-  }
+#ifdef CLIENT_DLL
+  extern void HL2SB_RegisterAchievements( lua_State *state, bool menu );
+  HL2SB_RegisterAchievements( L, false );
+#endif
 
   // The original Lua bootstrap installs named type reporting over the raw primitive.
 
@@ -5398,6 +5373,9 @@ LUALIB_API void luasrc_openlibs (lua_State *L) {
 //-----------------------------------------------------------------------------
 LUALIB_API int luaopen_ServerAIEnums( lua_State *L )
 {
+  lua_pushinteger( L, SOUND_DANGER );
+  lua_setglobal( L, "SOUND_DANGER" );
+
   LUA_SET_ENUM_LIB_BEGIN( L, "HULL" );
   lua_pushenum( L, HULL_HUMAN, "HUMAN" );
   lua_pushenum( L, HULL_SMALL_CENTERED, "SMALL_CENTERED" );

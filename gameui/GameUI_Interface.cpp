@@ -62,6 +62,7 @@
 
 #include <vgui/Cursor.h>
 #include <KeyValues.h>
+#include <vgui/IInput.h>
 #include <vgui/ILocalize.h>
 #include <vgui/IPanel.h>
 #include <vgui/IScheme.h>
@@ -235,6 +236,12 @@ void CGameUI::PostInit()
 //-----------------------------------------------------------------------------
 void CGameUI::SetLoadingBackgroundDialog( vgui::VPANEL panel )
 {
+	if ( g_hLoadingBackgroundDialog && g_hLoadingBackgroundDialog != panel )
+	{
+		HideLoadingBackgroundDialog();
+		if ( g_hLoadingDialog.Get() && vgui::input()->GetAppModalSurface() == g_hLoadingDialog->GetVPanel() )
+			vgui::input()->SetAppModalSurface( NULL );
+	}
 	g_hLoadingBackgroundDialog = panel;
 }
 
@@ -757,14 +764,7 @@ void CGameUI::OnGameUIActivated()
 	BasePanel()->OnGameUIActivated();
 
 	if ( GameClientExports() )
-	{
-		const char *pGameName = CommandLine()->ParmValue( "-game", "hl2" );
-		// only want to run this for TF2
-		if ( ( Q_stricmp( pGameName, "tf" ) == 0 ) || ( Q_stricmp( pGameName, "tf_beta" ) == 0 ) )
-		{
-			GameClientExports()->OnGameUIActivated();
-		}
-	}
+		GameClientExports()->OnGameUIActivated();
 }
 
 //-----------------------------------------------------------------------------
@@ -773,14 +773,7 @@ void CGameUI::OnGameUIActivated()
 void CGameUI::OnGameUIHidden()
 {
 	if ( GameClientExports() )
-	{
-		const char *pGameName = CommandLine()->ParmValue( "-game", "hl2" );
-		// only want to run this for TF2
-		if ( ( Q_stricmp( pGameName, "tf" ) == 0 ) || ( Q_stricmp( pGameName, "tf_beta" ) == 0 ) )
-		{
-			GameClientExports()->OnGameUIHidden();
-		}
-	}
+		GameClientExports()->OnGameUIHidden();
 
 	// unpause the game when leaving the UI
 	if ( engine->GetMaxClients() <= 1 )
@@ -1184,6 +1177,7 @@ void CGameUI::ShowLoadingBackgroundDialog()
 		vgui::ipanel()->PerformApplySchemeSettings( g_hLoadingBackgroundDialog );
 		vgui::ipanel()->SetVisible( g_hLoadingBackgroundDialog, true );		
 		vgui::ipanel()->MoveToFront( g_hLoadingBackgroundDialog );
+		vgui::surface()->MovePopupToFront( g_hLoadingBackgroundDialog );
 		vgui::ipanel()->SendMessage( g_hLoadingBackgroundDialog, new KeyValues( "activate" ), staticPanel->GetVPanel() );
 	}
 }
@@ -1195,8 +1189,8 @@ void CGameUI::HideLoadingBackgroundDialog()
 {
 	if ( g_hLoadingBackgroundDialog )
 	{
-		vgui::ipanel()->SetParent( g_hLoadingBackgroundDialog, NULL );
 		vgui::ipanel()->SetVisible( g_hLoadingBackgroundDialog, false );		
+		vgui::ipanel()->SetParent( g_hLoadingBackgroundDialog, NULL );
 		vgui::ipanel()->MoveToBack( g_hLoadingBackgroundDialog );
 		vgui::ipanel()->SendMessage( g_hLoadingBackgroundDialog, new KeyValues( "deactivate" ), staticPanel->GetVPanel() );
 	}

@@ -110,6 +110,7 @@ struct MenuNamedTimer
 static std::map<std::string, MenuNamedTimer> s_MenuNamedTimers;
 static CDllDemandLoader s_MenuGameUI( "GameUI" );
 static bool s_MenuOverrideActive = false;
+static bool s_StockMenuBootPending = false;
 static bool s_OpeningCrosshairSetup = false;
 static vgui::DHANDLE<vgui::Panel> s_CrosshairSetupFrame;
 
@@ -140,6 +141,30 @@ public:
 static CHL2SBMenuLifecycle s_MenuLifecycle;
 EXPOSE_SINGLE_INTERFACE_GLOBALVAR( CHL2SBMenuLifecycle, IHL2SBMenuLifecycle,
 	HL2SB_MENU_LIFECYCLE_VERSION, s_MenuLifecycle );
+
+vgui::VPANEL HL2SB_CreateMapLoadingBrowser( lua_State *state );
+void HL2SB_UpdateMapLoadingBrowser( const HL2SBMapLoadingDetails &details, const char *status );
+void HL2SB_DestroyMapLoadingBrowser();
+
+class CHL2SBMapLoadingBrowser : public IHL2SBMapLoadingBrowser
+{
+public:
+	vgui::VPANEL Start() override
+	{
+		HL2SB_DestroyMapLoadingBrowser();
+		return HL2SB_CreateMapLoadingBrowser( LGameUI );
+	}
+
+	void Update( const HL2SBMapLoadingDetails &details, const char *status ) override
+	{
+		HL2SB_UpdateMapLoadingBrowser( details, status );
+	}
+
+	void Stop() override { HL2SB_DestroyMapLoadingBrowser(); }
+};
+static CHL2SBMapLoadingBrowser s_MapLoadingBrowser;
+EXPOSE_SINGLE_INTERFACE_GLOBALVAR( CHL2SBMapLoadingBrowser, IHL2SBMapLoadingBrowser,
+	HL2SB_MAP_LOADING_BROWSER_VERSION, s_MapLoadingBrowser );
 
 static std::map<std::string, unsigned int> s_MenuPermanentPermissions;
 static std::map<std::string, unsigned int> s_MenuTemporaryPermissions;
@@ -305,25 +330,92 @@ static void HL2SB_ClearMenuOverride()
 	s_MenuOverrideActive = false;
 }
 
-static int HL2SB_SetMenuOverride( lua_State *state )
-{
-	vgui::Panel *panel = luaL_checkpanel( state, 1 );
-	IGameUI *gameUI = HL2SB_GetMenuGameUI();
-	if ( !panel || !gameUI || CommandLine()->HasParm( "-mainmenusource" ) )
-	{
-		lua_pushboolean( state, false );
-		return 1;
-	}
-	gameUI->SetMainMenuOverride( panel->GetVPanel() );
-	s_MenuOverrideActive = true;
-	lua_pushboolean( state, true );
-	return 1;
-}
-
-static int HL2SB_RestoreMenuOverride( lua_State *state )
+static int HL2SB_StockMenuRemoved( lua_State *state )
 {
 	HL2SB_ClearMenuOverride();
 	return 0;
+}
+
+static int HL2SB_StockMenuDocumentLoaded( lua_State *state )
+{
+	const char *url = lua_tostring( state, 2 );
+	if ( s_MenuOverrideActive || !url || Q_stricmp( url, "asset://garrysmod/html/menu.html" ) )
+		return 0;
+
+	lua_getglobal( state, "pnlMainMenu" );
+	vgui::Panel *panel = lua_topanel( state, -1 );
+	if ( !panel )
+		return 0;
+
+	lua_getfield( state, -1, "HTML" );
+	vgui::Panel *html = lua_topanel( state, 1 );
+	if ( !html || lua_topanel( state, -1 ) != html )
+		return 0;
+
+	if ( IGameUI *gameUI = HL2SB_GetMenuGameUI() )
+	{
+		lua_pushcfunction( state, HL2SB_StockMenuRemoved );
+		lua_setfield( state, -3, "OnRemove" );
+		s_MenuOverrideActive = true;
+		gameUI->SetMainMenuOverride( panel->GetVPanel() );
+	}
+	return 0;
+}
+
+static void HL2SB_BindStockMenuDocumentCallback( lua_State *state )
+{
+	const int top = lua_gettop( state );
+	lua_getglobal( state, "pnlMainMenu" );
+	if ( lua_topanel( state, -1 ) )
+	{
+		lua_getfield( state, -1, "HTML" );
+		if ( lua_topanel( state, -1 ) )
+		{
+			lua_pushcfunction( state, HL2SB_StockMenuDocumentLoaded );
+			lua_setfield( state, -2, "OnFinishLoadingDocument" );
+			s_StockMenuBootPending = false;
+		}
+	}
+	lua_settop( state, top );
+}
+
+static bool HL2SB_LoadStockMainMenu( lua_State *state )
+{
+#ifdef __ANDROID__
+	return false;
+#else
+	if ( CommandLine()->HasParm( "-mainmenusource" ) )
+		return false;
+
+	static const char *const scripts[] = {
+		LUA_PATH_MODULES "/markup.lua",
+		LUA_ROOT "/menu/workshop_files.lua",
+		LUA_ROOT "/menu/javascript_util.lua",
+		LUA_ROOT "/menu/tooltips.lua",
+		LUA_ROOT "/menu/derma_icon_browser.lua",
+		LUA_ROOT "/menu/menu.lua",
+	};
+
+	if ( !filesystem->FileExists( "html/menu.html", "MOD" ) )
+	{
+		Warning( "[HL2SB] HTML main menu unavailable: missing html/menu.html. Using the Source menu.\n" );
+		return false;
+	}
+	for ( const char *script : scripts )
+	{
+		if ( !filesystem->FileExists( script, "MOD" ) )
+		{
+			Warning( "[HL2SB] HTML main menu unavailable: missing %s. Using the Source menu.\n", script );
+			return false;
+		}
+	}
+	for ( const char *script : scripts )
+	{
+		if ( luasrc_dofile( state, script ) != 0 )
+			return false;
+	}
+	return true;
+#endif
 }
 
 static int HL2SB_MenuIsInGame( lua_State *state )
@@ -858,7 +950,11 @@ public:
 			else lua_pop( LGameUI, 1 );
 		}
 		if ( LGameUI )
+		{
 			MenuRunNamedTimers( LGameUI, now );
+			if ( s_StockMenuBootPending )
+				HL2SB_BindStockMenuDocumentCallback( LGameUI );
+		}
 		HL2SB_MenuCallHook( "Think" );
 		m_bInTick = false;
 	}
@@ -870,6 +966,9 @@ void HL2SB_MenuRuntimeStart()
 {
 	if ( !LGameUI || s_pMenuTick ) return;
 	s_pMenuTick = new CHL2SBMenuTick();
+	s_StockMenuBootPending = HL2SB_LoadStockMainMenu( LGameUI );
+	if ( !s_StockMenuBootPending && luasrc_dofile( LGameUI, LUA_ROOT "/menu/crosshair_setup.lua" ) != 0 )
+		luasrc_LuaWarnMsgF( "HL2SB: menu realm: crosshair setup failed to load\n" );
 	HL2SB_MenuCallHook( "MenuStart" );
 }
 
@@ -894,6 +993,7 @@ void HL2SB_MenuRuntimeStop()
 	s_ManifestCallbacks.clear();
 	s_ManifestRunning = false;
 	s_ManifestFinished.store( false );
+	s_StockMenuBootPending = false;
 	HL2SB_ClearMenuOverride();
 	if ( s_pMenuTick )
 	{
@@ -1066,8 +1166,6 @@ static int lua_HL2SB_MenuConsoleCommand( lua_State *L )
 //-----------------------------------------------------------------------------
 static const luaL_Reg gameui_menu_funcs[] =
 {
-	{ "HL2SB_SetMenuOverride", HL2SB_SetMenuOverride },
-	{ "HL2SB_RestoreMenuOverride", HL2SB_RestoreMenuOverride },
 	{ "IsInGame", HL2SB_MenuIsInGame },
 	{ "IsInLoading", HL2SB_MenuIsInLoading },
 	{ "CanAddServerToFavorites", HL2SB_MenuCanAddServerToFavorites },

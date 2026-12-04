@@ -502,6 +502,7 @@ public:
 			bool			CanEnterVehicle( IServerVehicle *pVehicle, int nRole );
 	virtual bool			EnterVehicle( IServerVehicle *pVehicle, int nRole );
 	virtual bool			GetInVehicle( IServerVehicle *pVehicle, int nRole );
+	bool					ExitVehicle( void ) OVERRIDE;
 	virtual void			LeaveVehicle( const Vector &vecExitPoint = vec3_origin, const QAngle &vecExitAngles = vec3_angle );
 	int						GetVehicleAnalogControlBias() { return m_iVehicleAnalogBias; }
 	void					SetVehicleAnalogControlBias( int bias ) { m_iVehicleAnalogBias = bias; }
@@ -764,6 +765,7 @@ public:
 	bool	SetFOV( CBaseEntity *pRequester, int FOV, float zoomRate = 0.0f, int iZoomStart = 0 );	// Alters the base FOV of the player (must have a valid requester)
 	void	SetDefaultFOV( int FOV );											// Sets the base FOV if nothing else is affecting it by zooming
 	CBaseEntity *GetFOVOwner( void ) { return m_hZoomOwner; }
+	void SetFOVOwnerFromSaveValue( CBaseEntity *pOwner ) { m_hZoomOwner = pOwner; }
 	float	GetFOVDistanceAdjustFactor(); // shared between client and server
 	float	GetFOVDistanceAdjustFactorForNetworking();
 
@@ -877,12 +879,6 @@ public:
 	IMPLEMENT_NETWORK_VAR_FOR_DERIVED( m_hGroundEntity );
 
 	IMPLEMENT_NETWORK_VAR_FOR_DERIVED( m_lifeState );
-	IMPLEMENT_NETWORK_VAR_FOR_DERIVED( m_iHealth );
-	// HL2SB: m_iMaxHealth is a CNetworkVarForDerived on CBaseEntity, so a derived
-	// class has to opt into the change notification before it can put the variable
-	// in its send table.  Same treatment as m_iHealth above; the matching send prop
-	// is in DT_BasePlayer (player.cpp) and the client's is in c_baseplayer.cpp.
-	IMPLEMENT_NETWORK_VAR_FOR_DERIVED( m_iMaxHealth );
 	IMPLEMENT_NETWORK_VAR_FOR_DERIVED( m_vecBaseVelocity );
 	IMPLEMENT_NETWORK_VAR_FOR_DERIVED( m_nNextThinkTick );
 	IMPLEMENT_NETWORK_VAR_FOR_DERIVED( m_vecVelocity );
