@@ -61,6 +61,7 @@ extern bool HL2SB_GetWorldClickDirection( Vector &direction, const CViewSetup *s
 #include "player_resource.h"
 #include "player_pickup.h"
 #endif
+#include "baseviewmodel_shared.h"
 #include "lbasecombatweapon_shared.h"
 #include "lbaseentity_shared.h"
 #include "lgametrace.h"
@@ -344,6 +345,15 @@ static int CBasePlayer_CmdRemoveKey (lua_State *L) {
   return 0;
 }
 
+static int CBasePlayer_CmdSetMouseX (lua_State *L) {
+  const short mouseX = (short)luaL_checkint(L, 2);
+  lua_pushinteger(L, mouseX);
+  lua_setfield(L, 1, "mousedx");
+  CUserCmd *command = HL2SB_GetScopedUserCmd(L, 1);
+  if (command) command->mousedx = mouseX;
+  return 0;
+}
+
 static int CBasePlayer_CmdSetMouseY (lua_State *L) {
   const short mouseY = (short)(int)luaL_checknumber(L, 2);
   lua_pushinteger(L, mouseY);
@@ -366,6 +376,7 @@ static int CBasePlayer_CmdTickCount (lua_State *L) {
 static const luaL_Reg HL2SB_UserCmdMeta[] = {
   {"AddKey",             CBasePlayer_CmdAddKey},
   {"RemoveKey",          CBasePlayer_CmdRemoveKey},
+  {"SetMouseX",          CBasePlayer_CmdSetMouseX},
   {"SetMouseY",          CBasePlayer_CmdSetMouseY},
   {"CommandNumber",      CBasePlayer_CmdCommandNumber},
   {"TickCount",          CBasePlayer_CmdTickCount},
@@ -452,6 +463,7 @@ void HL2SB_PushUserCmdTable (lua_State *L, const CUserCmd *pCmd) {
   lua_pushcfunction(L, CBasePlayer_CmdSetUpMove);      lua_setfield(L, -2, "SetUpMove");
   lua_pushcfunction(L, CBasePlayer_CmdAddKey);         lua_setfield(L, -2, "AddKey");
   lua_pushcfunction(L, CBasePlayer_CmdRemoveKey);      lua_setfield(L, -2, "RemoveKey");
+  lua_pushcfunction(L, CBasePlayer_CmdSetMouseX);      lua_setfield(L, -2, "SetMouseX");
   lua_pushcfunction(L, CBasePlayer_CmdSetMouseY);      lua_setfield(L, -2, "SetMouseY");
   lua_pushcfunction(L, CBasePlayer_CmdCommandNumber);  lua_setfield(L, -2, "CommandNumber");
 
@@ -1119,6 +1131,27 @@ static int CBasePlayer_GetViewModel (lua_State *L) {
   return 1;
 }
 
+// Hide only the selected native viewmodel. Lua viewmodels still use the pass.
+static int CBasePlayer_DrawViewModel( lua_State *L )
+{
+  CBasePlayer *pPlayer = luaL_checkplayer( L, 1 );
+  const lua_Number requested = lua_type( L, 3 ) == LUA_TNUMBER ? lua_tonumber( L, 3 ) : 0;
+  const int nSlot = requested >= 0 ? static_cast<int>( MIN( requested, lua_Number( 2 ) ) ) : 0;
+  if ( nSlot >= MAX_VIEWMODELS )
+    return 0;
+
+  CBaseViewModel *pViewModel = pPlayer->GetViewModel( nSlot );
+  const bool bHide = !lua_toboolean( L, 2 );
+  if ( !pViewModel || pViewModel->IsEffectActive( EF_NODRAW ) == bHide )
+    return 0;
+
+  if ( bHide )
+    pViewModel->AddEffects( EF_NODRAW );
+  else
+    pViewModel->RemoveEffects( EF_NODRAW );
+  return 0;
+}
+
 static int CBasePlayer_GetWaterJumpTime (lua_State *L) {
   lua_pushnumber(L, luaL_checkplayer(L, 1)->GetWaterJumpTime());
   return 1;
@@ -1171,6 +1204,21 @@ static int CBasePlayer_IsHLTV (lua_State *L) {
   lua_pushboolean(L, luaL_checkplayer(L, 1)->IsHLTV());
   return 1;
 }
+
+#ifndef CLIENT_DLL
+static int CBasePlayer_IsConnected (lua_State *L) {
+  lua_pushboolean(L, luaL_checkplayer(L, 1)->IsConnected());
+  return 1;
+}
+
+static int CBasePlayer_IsFullyAuthenticated (lua_State *L) {
+  CBasePlayer *player = luaL_checkplayer(L, 1);
+  const bool listenHost = !engine->IsDedicatedServer() && player->entindex() == 1;
+  lua_pushboolean(L, !player->IsBot() && (gpGlobals->maxClients == 1 || listenHost ||
+      engine->IsClientFullyAuthenticated(player->edict())));
+  return 1;
+}
+#endif
 
 static int CBasePlayer_IsInAVehicle (lua_State *L) {
   lua_pushboolean(L, luaL_checkplayer(L, 1)->IsInAVehicle());
@@ -3581,12 +3629,17 @@ static const luaL_Reg CBasePlayermeta[] = {
   {"GetUserGroup", CBasePlayer_GetUserGroup},
 
   {"GetViewModel", CBasePlayer_GetViewModel},
+  {"DrawViewModel", CBasePlayer_DrawViewModel},
   {"GetWaterJumpTime", CBasePlayer_GetWaterJumpTime},
   {"HasWeapon", CBasePlayer_HasWeapon},
   {"GetWeapon", CBasePlayer_GetWeapon},
   {"HintMessage", CBasePlayer_HintMessage},
   //{"IncrementEFNoInterpParity", CBasePlayer_IncrementEFNoInterpParity},
   {"IsBot", CBasePlayer_IsBot},
+#ifndef CLIENT_DLL
+  {"IsConnected", CBasePlayer_IsConnected},
+  {"IsFullyAuthenticated", CBasePlayer_IsFullyAuthenticated},
+#endif
   {"IsHLTV", CBasePlayer_IsHLTV},
   {"IsInAVehicle", CBasePlayer_IsInAVehicle},
   // HL2SB (2026-09-27): GMod spells it InVehicle() - the ported base-gamemode
@@ -4104,6 +4157,10 @@ int HL2SB_LuaMoveHooks( CBasePlayer *pPlayer, CMoveData *pMove, const char *pszH
 			}
 			lua_pop( L, 1 );
 
+			lua_getfield( L, -1, "mousedx" );
+			if ( pMutCmd != NULL && lua_isnumber( L, -1 ) )
+				pMutCmd->mousedx = (short)lua_tointeger( L, -1 );
+			lua_pop( L, 1 );
 			lua_getfield( L, -1, "mousedy" );
 			if ( pMutCmd != NULL && lua_isnumber( L, -1 ) )
 				pMutCmd->mousedy = (short)lua_tointeger( L, -1 );
@@ -4168,6 +4225,10 @@ void HL2SB_LuaStartCommand( CBasePlayer *pPlayer, CUserCmd *pCmd )
 			pCmd->buttons = (int)lua_tointeger( L, -1 );
 		lua_pop( L, 1 );
 
+		lua_getfield( L, -1, "mousedx" );
+		if ( lua_isnumber( L, -1 ) )
+			pCmd->mousedx = (short)lua_tointeger( L, -1 );
+		lua_pop( L, 1 );
 		lua_getfield( L, -1, "mousedy" );
 		if ( lua_isnumber( L, -1 ) )
 			pCmd->mousedy = (short)lua_tointeger( L, -1 );

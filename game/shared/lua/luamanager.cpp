@@ -374,7 +374,52 @@ static void LuaMakeRelative (char *pszPath, int nSize) {
 }
 
 static const int HL2SB_LUA_FILE_SKIPPED = -1;
-static int HL2SB_LoadLuaFile( lua_State *L, const char *filename, bool execute );
+enum LuaFileLoadMode
+{
+  LUA_FILE_EXECUTE,
+  LUA_FILE_COMPILE,
+  LUA_FILE_REQUIRE,
+};
+static int HL2SB_LoadLuaFile( lua_State *L, const char *filename, LuaFileLoadMode mode );
+
+static int HL2SB_MountedLuaModuleSearcher( lua_State *L )
+{
+  size_t length;
+  const char *name = luaL_checklstring( L, 1, &length );
+  char filename[MAX_PATH] = LUA_PATH_MODULES "/";
+  const size_t prefix = sizeof( LUA_PATH_MODULES "/" ) - 1;
+  if ( length == 0 || length > sizeof( filename ) - prefix - sizeof( "/init.lua" ) )
+    return 0;
+
+  // Match Lua's dotted module names without allowing traversal or absolute paths.
+  bool previousSeparator = true;
+  for ( size_t i = 0; i < length; ++i )
+  {
+    const char ch = name[i];
+    const bool separator = ch == '.' || ch == '/' || ch == '\\';
+    if ( ch == '\0' || ch == ':' || ( separator && previousSeparator ) )
+      return 0;
+    filename[prefix + i] = separator ? '/' : ch;
+    previousSeparator = separator;
+  }
+  if ( previousSeparator )
+    return 0;
+
+  const size_t baseLength = prefix + length;
+  static const char *const suffixes[] = { ".lua", "/init.lua" };
+  for ( int i = 0; i < ARRAYSIZE( suffixes ); ++i )
+  {
+    Q_strncpy( filename + baseLength, suffixes[i], sizeof( filename ) - baseLength );
+    const int status = HL2SB_LoadLuaFile( L, filename, LUA_FILE_REQUIRE );
+    if ( status == 0 )
+      return 1; // Let require execute and cache the loader.
+    if ( status != HL2SB_LUA_FILE_SKIPPED )
+      return lua_error( L );
+  }
+
+  lua_pushfstring( L, "\n\tno accessible mounted Lua module '%s' in %s", name, LUA_PATH_MODULES );
+  return 1;
+}
 
 static int HL2SB_IncludeFile (lua_State *L, bool execute) {
   const int nTop = lua_gettop( L );
@@ -421,7 +466,7 @@ static int HL2SB_IncludeFile (lua_State *L, bool execute) {
     }
   }
   if (!found) Q_strncpy(filename, name, sizeof(filename));
-  if ( HL2SB_LoadLuaFile( L, filename, execute ) != 0 ) {
+  if ( HL2SB_LoadLuaFile( L, filename, execute ? LUA_FILE_EXECUTE : LUA_FILE_COMPILE ) != 0 ) {
     lua_settop( L, nTop );
     return 0;
   }
@@ -452,6 +497,9 @@ static int luasrc_DeriveGamemode( lua_State *state ) {
   lua_pop( state, 1 );
   return 0;
 }
+
+void HL2SB_OpenLuaHTTP( lua_State *state );
+void HL2SB_CancelLuaHTTP( lua_State *state );
 
 static const luaL_Reg base_funcs[] = {
   {"print", luasrc_print},
@@ -605,20 +653,55 @@ static CLuaWorkshopRequests s_LuaWorkshopRequests;
 #endif
 
 #ifdef CLIENT_DLL
-static int luasrc_WorkshopFileInfo( lua_State *L )
+int HL2SB_WorkshopDownloadPreview( lua_State *state );
+void HL2SB_WorkshopCancelPreviewDownloads( lua_State *state );
+
+static uint64 ParseWorkshopId( lua_State *L )
 {
   const char *text = luaL_checkstring( L, 1 );
-  luaL_checktype( L, 2, LUA_TFUNCTION );
   // Keep published IDs as decimal strings rather than losing uint64 precision.
   uint64 id = 0;
-  if ( !text[0] )
-    return 0;
   for ( const char *p = text; *p; ++p )
   {
     if ( *p < '0' || *p > '9' || id > ( ~(uint64)0 - (*p - '0') ) / 10 )
       return 0;
     id = id * 10 + (*p - '0');
   }
+  return id;
+}
+
+static int luasrc_WorkshopIsSubscribed( lua_State *L )
+{
+  const uint64 id = ParseWorkshopId( L );
+  bool subscribed = false;
+#ifndef NO_STEAM
+  ISteamUGC *ugc = steamapicontext ? steamapicontext->SteamUGC() : NULL;
+  subscribed = id && ugc && ( ugc->GetItemState( id ) & k_EItemStateSubscribed );
+#endif
+  lua_pushboolean( L, subscribed );
+  return 1;
+}
+
+static int luasrc_WorkshopViewFile( lua_State *L )
+{
+  const uint64 id = ParseWorkshopId( L );
+#ifndef NO_STEAM
+  ISteamFriends *friends = steamapicontext ? steamapicontext->SteamFriends() : NULL;
+  if ( id && friends )
+  {
+    char url[128];
+    V_snprintf( url, sizeof(url), "https://steamcommunity.com/sharedfiles/filedetails/?id=%llu",
+                static_cast<unsigned long long>( id ) );
+    friends->ActivateGameOverlayToWebPage( url );
+  }
+#endif
+  return 0;
+}
+
+static int luasrc_WorkshopFileInfo( lua_State *L )
+{
+  const uint64 id = ParseWorkshopId( L );
+  luaL_checktype( L, 2, LUA_TFUNCTION );
   if ( id == 0 )
     return 0;
 #ifndef NO_STEAM
@@ -662,11 +745,18 @@ static void HL2SB_OpenWorkshopLibrary( lua_State *L )
   }
   lua_pushcfunction( L, luasrc_WorkshopFileInfo );
   lua_setfield( L, -2, "FileInfo" );
+  lua_pushcfunction( L, luasrc_WorkshopIsSubscribed );
+  lua_setfield( L, -2, "IsSubscribed" );
+  lua_pushcfunction( L, luasrc_WorkshopViewFile );
+  lua_setfield( L, -2, "ViewFile" );
+  lua_pushcfunction( L, HL2SB_WorkshopDownloadPreview );
+  lua_setfield( L, -2, "Download" );
   lua_setglobal( L, "steamworks" );
 }
 #endif
 
 static void base_open (lua_State *L) {
+  HL2SB_OpenLuaHTTP( L );
   /* set global _R */
   lua_pushvalue(L, LUA_REGISTRYINDEX);
   lua_setglobal(L, "_R");
@@ -750,6 +840,23 @@ void luasrc_setmodulepaths(lua_State *L) {
   // gmod13_open 入口）。绝对路径来自这里的 gamePath -- 安卓上 cwd 是 "/"，
   // 相对路径的 loadlib 必然失败，所以模块路径从第一天起就用绝对路径。
   HL2SB_InstallBinaryModuleSearcher( L, gamePath );
+
+  // The stock Lua searcher uses stdio, so it cannot see mounted addon paths.
+  // Keep the existing preload, disk Lua and GMod binary searchers in order.
+  lua_getglobal( L, "table" );
+  lua_getfield( L, -1, "insert" );
+  lua_getglobal( L, LUA_LOADLIBNAME );
+  lua_getfield( L, -1, "searchers" );
+  if ( lua_isnil( L, -1 ) )
+  {
+    lua_pop( L, 1 );
+    lua_getfield( L, -1, "loaders" );
+  }
+  lua_remove( L, -2 );
+  lua_pushinteger( L, 4 ); // After the GMod binary searcher at index 3.
+  lua_pushcfunction( L, HL2SB_MountedLuaModuleSearcher );
+  lua_call( L, 3, 0 );
+  lua_pop( L, 1 );
 
   // HL2SB (sbrust): GMod 的 lua_shared 把 g_pFullFileSystem / cvar 两个引擎
   // 接口指针作为数据导出给第三方模块；本分叉的槽位在 lua_shared.dll 里，
@@ -1096,6 +1203,7 @@ void luasrc_shutdown_gameui (void) {
   // Shutdown hooks can still schedule timers after the menu frame pump stops.
   extern void HL2SB_MenuShutdownTimers( lua_State *state );
   HL2SB_MenuShutdownTimers( LGameUI );
+  HL2SB_CancelLuaHTTP( LGameUI );
   lua_close(LGameUI);
 
   // HL2SB (2026-10-01): 置空全局指针，与 luasrc_shutdown() 对 L 的处理同款。
@@ -1810,7 +1918,9 @@ void luasrc_shutdown (void) {
   // LevelShutdown and ShutDown hooks may queue new async sound loads.
   // Drain their registry references while the old VM is still live.
   HL2SB_AudioLevelShutdown();
+  HL2SB_WorkshopCancelPreviewDownloads( L );
 #endif
+  HL2SB_CancelLuaHTTP( L );
   lua_close(L);
   ResetLuaAmmoTypes();
 
@@ -2643,7 +2753,8 @@ static bool HL2SB_LuaMatchesServerManifest( const char *filename, char *contents
 }
 #endif
 
-static int HL2SB_LoadLuaFile (lua_State *L, const char *filename, bool execute) {
+static int HL2SB_LoadLuaFile (lua_State *L, const char *filename, LuaFileLoadMode mode) {
+  const bool execute = mode == LUA_FILE_EXECUTE;
 
 	// HL2SB: an ABSOLUTE path cannot be opened with pathID "MOD" (see
 	// LuaMakeRelative) -- several loaders hand us RelativePathToFullPath output,
@@ -2665,6 +2776,8 @@ static int HL2SB_LoadLuaFile (lua_State *L, const char *filename, bool execute) 
 	{
 		if ( hl2sb_dev_msgs.GetBool() )
 		luasrc_LuaInfoMsgF( "[Lua] %s: addon is DISABLED - skipped\n", filename );
+		if ( mode == LUA_FILE_REQUIRE )
+			return HL2SB_LUA_FILE_SKIPPED;
 		if ( !execute )
 			luaL_loadstring( L, "" );
 		return 0;
@@ -2684,6 +2797,8 @@ static int HL2SB_LoadLuaFile (lua_State *L, const char *filename, bool execute) 
 	// file is not visible through the engine filesystem.
 	if ( !filesystem || !filesystem->FileExists( filename, "MOD" ) )
 	{
+		if ( mode == LUA_FILE_REQUIRE )
+			return HL2SB_LUA_FILE_SKIPPED;
 #ifdef CLIENT_DLL
 		// Don't fall back to the process filesystem while a remote server
 		// restricts client Lua. Normal game files come from the MOD mounts.
@@ -2764,7 +2879,7 @@ static int HL2SB_LoadLuaFile (lua_State *L, const char *filename, bool execute) 
 	int iError = luaL_loadbuffer( L, pOut, o, chunkname );
 	if ( iError == 0 && execute )
 		iError = lua_pcall( L, 0, LUA_MULTRET, 0 );
-	if ( iError != 0 ) {
+	if ( iError != 0 && mode != LUA_FILE_REQUIRE ) {
 		luasrc_LuaErrorMsgF( "[Lua] FAILED %s: %s", filename, lua_tostring(L, -1) );
 		lua_pop(L, 1);
 	}
@@ -2773,7 +2888,7 @@ static int HL2SB_LoadLuaFile (lua_State *L, const char *filename, bool execute) 
 }
 
 LUA_API int luasrc_dofile (lua_State *L, const char *filename) {
-	return HL2SB_LoadLuaFile( L, filename, true );
+	return HL2SB_LoadLuaFile( L, filename, LUA_FILE_EXECUTE );
 }
 
 #ifndef CLIENT_DLL
@@ -4764,6 +4879,23 @@ bool luasrc_LoadGamemode (const char *gamemode) {
   }
 }
 
+static char s_NativeGamemodeHookKey;
+
+bool HL2SB_PushNativeGamemodeHook( lua_State *state, const char *name )
+{
+  lua_checkstack( state, 16 );
+  lua_pushlightuserdata( state, &s_NativeGamemodeHookKey );
+  lua_rawget( state, LUA_REGISTRYINDEX );
+  if ( !lua_isfunction( state, -1 ) )
+  {
+    lua_pop( state, 1 );
+    return false;
+  }
+  lua_pushstring( state, name );
+  lua_getglobal( state, "_GAMEMODE" );
+  return true;
+}
+
 bool luasrc_SetGamemode (const char *gamemode) {
   lua_getglobal(L, "gamemode");
   if (lua_istable(L, -1)) {
@@ -4776,6 +4908,16 @@ bool luasrc_SetGamemode (const char *gamemode) {
 	  // HL2SB: GMod scripts refer to the gamemode table as GAMEMODE.
 	  lua_getglobal(L, "_GAMEMODE");
 	  lua_setglobal(L, "GAMEMODE");
+	  // The native gamemode keeps its dispatcher when the gamemode is selected.
+	  // hook.Add/Remove still update the table held by that Lua closure.
+	  lua_getglobal( L, "hook" );
+	  if ( lua_istable( L, -1 ) )
+	  {
+	    lua_pushlightuserdata( L, &s_NativeGamemodeHookKey );
+	    lua_getfield( L, -2, "Call" );
+	    lua_rawset( L, LUA_REGISTRYINDEX );
+	  }
+	  lua_pop( L, 1 );
 	  lua_pushstring(L, gamemode);
 	  lua_setglobal(L, "GAMEMODE_NAME");
 	  // HL2SB: the base gamemode's content directory is shared by every

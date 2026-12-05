@@ -658,6 +658,11 @@ static int CBaseEntity_SetCustomCollisionCheck( lua_State *L ) {
   return 0;
 }
 
+static int CBaseEntity_GetCustomCollisionCheck( lua_State *L ) {
+  lua_pushboolean( L, HL2SB_HasCustomCollisionCheck( luaL_checkentity( L, 1 ) ) );
+  return 1;
+}
+
 static int CBaseEntity_CollisionRulesChanged (lua_State *L) {
   luaL_checkentity(L, 1)->CollisionRulesChanged();
   return 0;
@@ -1103,6 +1108,32 @@ void HL2SB_ReleaseLuaBulletCallback( lua_State *L, int nCallbackRef )
   }
 }
 
+// HL2SB: bound how deep a Lua FireBullets callback may re-enter itself.
+// A callback is allowed to call Entity:FireBullets again (ricochet /
+// penetration), but nothing limited the depth: a script that keeps firing
+// bullets from its own callback recursed a few hundred levels deep, each level
+// costing native + Lua stack, until the thread stack was exhausted
+// (STATUS_STACK_OVERFLOW, 0xC00000FD, seen in the log write at the bottom of
+// the chain).  Past the limit the nested callback is skipped and the bullet
+// keeps the C++ damage/effects defaults.
+static int  s_nLuaBulletCallbackDepth = 0;
+static bool s_bLuaBulletCallbackDepthWarned = false;
+static const int kMaxLuaBulletCallbackDepth = 8;
+
+class CHL2SB_LuaBulletCallbackDepthGuard
+{
+public:
+  CHL2SB_LuaBulletCallbackDepthGuard() { ++s_nLuaBulletCallbackDepth; }
+  ~CHL2SB_LuaBulletCallbackDepthGuard()
+  {
+    if ( --s_nLuaBulletCallbackDepth <= 0 )
+    {
+      s_nLuaBulletCallbackDepth = 0;
+      s_bLuaBulletCallbackDepthWarned = false;
+    }
+  }
+};
+
 void HL2SB_InvokeLuaBulletCallback(
   lua_State *L,
   int nCallbackRef,
@@ -1117,6 +1148,21 @@ void HL2SB_InvokeLuaBulletCallback(
 
   if ( !lua_checkstack( L, 32 ) )
     return;
+
+  if ( s_nLuaBulletCallbackDepth >= kMaxLuaBulletCallbackDepth )
+  {
+    // Warn once per runaway chain, then leave *pbDoDamage / *pbDoEffects as the
+    // caller set them so the shot still resolves.
+    if ( !s_bLuaBulletCallbackDepthWarned )
+    {
+      s_bLuaBulletCallbackDepthWarned = true;
+      luasrc_LuaWarnMsgF( "[HL2SB] FireBullets Callback recursion limit (%d) reached - nested callbacks are skipped\n",
+        kMaxLuaBulletCallbackDepth );
+    }
+    return;
+  }
+
+  CHL2SB_LuaBulletCallbackDepthGuard luaBulletCallbackDepthGuard;
 
   // Anchor the mutable CTakeDamageInfo userdata below the call so edits made
   // by Lua (e.g. dmgInfo:SetDamageType / SetDamage) propagate back into
@@ -1135,7 +1181,9 @@ void HL2SB_InvokeLuaBulletCallback(
     else
       lua_pushentity( L, pAttacker );
 
-    lua_pushtrace( L, tr );
+    // GMod callbacks receive a regular TraceResult table, including for each pellet.
+    lua_newtable( L );
+    lua_writetraceresult( L, lua_gettop( L ), tr );
     lua_pushvalue( L, nDamageIndex );
 
     const int iError = luasrc_pcall_named( L, 3, 1, 0, "FireBullets", "Callback" );
@@ -7782,6 +7830,7 @@ static const luaL_Reg CBaseEntitymeta[] = {
   {"ClearFlags", CBaseEntity_ClearFlags},
   {"CollisionRulesChanged", CBaseEntity_CollisionRulesChanged},
   {"SetCustomCollisionCheck", CBaseEntity_SetCustomCollisionCheck},
+  {"GetCustomCollisionCheck", CBaseEntity_GetCustomCollisionCheck},
   {"ComputeAbsDirection", CBaseEntity_ComputeAbsDirection},
   {"ComputeAbsPosition", CBaseEntity_ComputeAbsPosition},
   {"ComputeWorldSpaceSurroundingBox", CBaseEntity_ComputeWorldSpaceSurroundingBox},

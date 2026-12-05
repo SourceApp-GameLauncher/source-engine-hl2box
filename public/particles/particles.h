@@ -113,14 +113,15 @@ DEFPARTICLE_ATTRIBUTE( TRACE_P0, 17 );						// start pnt of trace
 DEFPARTICLE_ATTRIBUTE( TRACE_P1, 18 );						// end pnt of trace
 DEFPARTICLE_ATTRIBUTE( TRACE_HIT_T, 19 );					// 0..1 if hit
 DEFPARTICLE_ATTRIBUTE( TRACE_HIT_NORMAL, 20 );				// 0 0 0 if no hit
+DEFPARTICLE_ATTRIBUTE( NORMAL, 21 );
 
 
 #define MAX_PARTICLE_CONTROL_POINTS 64
 
 #define ATTRIBUTES_WHICH_ARE_VEC3S_MASK ( PARTICLE_ATTRIBUTE_TRACE_P0_MASK | PARTICLE_ATTRIBUTE_TRACE_P1_MASK | \
-										  PARTICLE_ATTRIBUTE_TRACE_HIT_NORMAL | PARTICLE_ATTRIBUTE_XYZ_MASK | \
+										  PARTICLE_ATTRIBUTE_TRACE_HIT_NORMAL_MASK | PARTICLE_ATTRIBUTE_XYZ_MASK | \
                                           PARTICLE_ATTRIBUTE_PREV_XYZ_MASK | PARTICLE_ATTRIBUTE_TINT_RGB_MASK | \
-                                          PARTICLE_ATTRIBUTE_HITBOX_RELATIVE_XYZ_MASK )
+                                          PARTICLE_ATTRIBUTE_HITBOX_RELATIVE_XYZ_MASK | PARTICLE_ATTRIBUTE_NORMAL_MASK )
 #define ATTRIBUTES_WHICH_ARE_0_TO_1 (PARTICLE_ATTRIBUTE_ALPHA_MASK | PARTICLE_ATTRIBUTE_ALPHA2_MASK)
 #define ATTRIBUTES_WHICH_ARE_ANGLES (PARTICLE_ATTRIBUTE_ROTATION_MASK | PARTICLE_ATTRIBUTE_YAW_MASK )
 #define ATTRIBUTES_WHICH_ARE_INTS (PARTICLE_ATTRIBUTE_PARTICLE_ID_MASK | PARTICLE_ATTRIBUTE_HITBOX_INDEX_MASK )
@@ -924,13 +925,8 @@ struct ParticleRenderData_t
 	float m_flSortKey;										// what we sort by
 	int   m_nIndex;									 // index or fudged index (for child particles)
 	float m_flRadius;					   // effective radius, using visibility
-#if VALVE_LITTLE_ENDIAN
-	uint8 m_nAlpha;							// effective alpha, combining alpha and alpha2 and vis. 0 - 255
-	uint8 m_nAlphaPad[3];										// this will be written to
-#else
-	uint8 m_nAlphaPad[3];										// this will be written to
-	uint8 m_nAlpha;							// effective alpha, combining alpha and alpha2 and vis. 0 - 255
-#endif
+	uint32 m_nPackedAlpha;				// SIMD stores the 8-bit opacity in the low bits of this lane.
+	uint8 GetAlpha() const { return static_cast<uint8>( m_nPackedAlpha ); }
 };
 
 struct ExtendedParticleRenderData_t : ParticleRenderData_t
