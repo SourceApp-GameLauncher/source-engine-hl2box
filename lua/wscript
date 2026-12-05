@@ -164,6 +164,7 @@ def _lj_arch(bld):
 def build(bld):
 	lj_arch = _lj_arch(bld)
 	is_win = bld.env.DEST_OS == 'win32'
+	is_mac = bld.env.DEST_OS == 'darwin'
 	# x64 builds run in GC64 mode (the reference engine ships GC64 on x64;
 	# arm64 enables it through lj_arch.h unconditionally).
 	is_gc64 = lj_arch == 'x64'
@@ -306,7 +307,7 @@ def build(bld):
 		# Use the target C compiler driver for preprocessed assembly. Waf's
 		# generic assembler task has no AS configured on the Android path.
 		vm_asm = ctx.find_or_declare(LJ_GEN + '/lj_vm.S')
-		bvm_run('elfasm', vm_asm, [])
+		bvm_run('machasm' if is_mac else 'elfasm', vm_asm, [])
 		lj_vm_node = ctx.find_or_declare(LJ_GEN + '/lj_vm.o')
 		vm_tg = bld(
 			rule='${CC} ${CFLAGS} -c ${SRC} -o ${TGT}',
@@ -437,7 +438,7 @@ def build(bld):
 	shlib_tg.linkflags = Utils.to_list(getattr(shlib_tg, 'linkflags', [])) + [lj_vm_node.abspath()]
 	shlib_tg.lj_object = lj_vm_node
 	shlib_tg.use = Utils.to_list(shlib_tg.use) + ['lua_shared_glue_cpp']
-	if not is_win:
+	if bld.env.DEST_BINFMT == 'elf':
 		# LuaJIT's generated VM assembly has no .note.GNU-stack marker; without
 		# this the ELF .so ships an executable-stack flag and Android 10+
 		# rejects loading it (W^X), desktop glibc warns on every link.
