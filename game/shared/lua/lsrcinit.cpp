@@ -37,6 +37,7 @@ extern CSteamGameServerAPIContext *steamgameserverapicontext;
 // a Vector-declared variable, a 0..255 Color otherwise) and the vector/color
 // accessors it and sent_ball need.
 #include "luamanager.h"
+#include "hl2sb_lua_errors.h"
 #ifndef CLIENT_DLL
 #include "lua_saverestore.h"
 #include "multiplay_gamerules.h"
@@ -170,6 +171,21 @@ static bool HL2SB_GameFolderMatches( const HL2SB_GameDepot &game, const char *fo
   return false;
 }
 
+static std::vector<std::string> HL2SB_ConfiguredDepotPaths( const HL2SB_GameDepot &game ) {
+  const std::string prefix = "MOUNT_CFG_";
+  std::vector<std::string> paths = HL2SB_GameSearchPaths( (prefix + game.folder).c_str() );
+  const char *position = game.extraFolders;
+  while ( *position ) {
+    const char *end = strchr( position, ';' );
+    if ( !end ) end = position + strlen( position );
+    const std::string pathID = prefix + std::string( position, end - position );
+    const std::vector<std::string> extra = HL2SB_GameSearchPaths( pathID.c_str() );
+    paths.insert( paths.end(), extra.begin(), extra.end() );
+    position = *end ? end + 1 : end;
+  }
+  return paths;
+}
+
 static bool HL2SB_IsDepotSearchPath( const HL2SB_GameDepot &game, const std::string &path ) {
   // Addon and download directory names do not identify mounted games.
   if ( Q_stristr( path.c_str(), "/addons/" ) || Q_stristr( path.c_str(), "/download/" ) ||
@@ -208,12 +224,13 @@ void HL2SB_RefreshGameContentPaths() {
   const std::vector<std::string> paths = HL2SB_GameSearchPaths( "GAME" );
   std::vector<GamePath> next;
   for ( int i = 0; i < ARRAYSIZE(s_GameDepots); ++i ) {
+    const HL2SB_GameDepot &game = s_GameDepots[i];
+    const std::vector<std::string> configured = HL2SB_ConfiguredDepotPaths( game );
     for ( size_t j = 0; j < paths.size(); ++j ) {
-      if ( HL2SB_IsDepotSearchPath( s_GameDepots[i], paths[j] ) ) {
-        const GamePath entry( paths[j], s_GameDepots[i].folder );
-        bool duplicate = false;
-        for ( size_t k = 0; k < next.size(); ++k ) if ( next[k] == entry ) duplicate = true;
-        if ( !duplicate ) next.push_back( entry );
+      if ( std::find( configured.begin(), configured.end(), paths[j] ) != configured.end() ||
+           HL2SB_IsDepotSearchPath( game, paths[j] ) ) {
+        const GamePath entry( paths[j], game.folder );
+        if ( std::find( next.begin(), next.end(), entry ) == next.end() ) next.push_back( entry );
       }
     }
   }
@@ -268,7 +285,7 @@ int HL2SB_EngineGetGames( lua_State *L ) {
     lua_pushstring(L, game.folder); lua_setfield(L, -2, "folder");
     lua_pushstring(L, game.title); lua_setfield(L, -2, "title");
     lua_pushinteger(L, game.appID); lua_setfield(L, -2, "depot");
-    lua_pushboolean(L, mounted); lua_setfield(L, -2, "mounted");
+    lua_pushboolean(L, mounted || !HL2SB_ConfiguredDepotPaths( game ).empty()); lua_setfield(L, -2, "mounted");
     lua_pushboolean(L, installed); lua_setfield(L, -2, "installed");
     lua_pushboolean(L, owned); lua_setfield(L, -2, "owned");
     lua_rawseti(L, -2, i + 1);
@@ -354,7 +371,8 @@ static std::vector<HL2SB_ContentSource> HL2SB_ContentSources() {
     FileFindHandle_t handle;
     const char *name = filesystem->FindFirstEx( (bases[i] + "/*").c_str(), NULL, &handle );
     while ( name ) {
-      if ( name[0] != '.' && filesystem->FindIsDirectory( handle ) && Q_stricmp( name, "hl2sb" ) )
+      if ( name[0] != '.' && filesystem->FindIsDirectory( handle ) && Q_stricmp( name, "hl2sb" ) &&
+           Q_stricmp( name, "garrysmod" ) )
         HL2SB_AddContentSource( sources, 0, name, name, bases[i] );
       name = filesystem->FindNext( handle );
     }
@@ -416,16 +434,50 @@ static void HL2SB_MountContentSource( const HL2SB_ContentSource &source ) {
     HL2SB_RefreshGameContentPaths();
 }
 
-void HL2SB_MountSelectedGameContent() {
-  FileHandle_t file = filesystem->Open( "gamecontent.txt", "r", "MOD" );
-  if ( file == FILESYSTEM_INVALID_HANDLE ) return;
+bool HL2SB_IsGarrysModGameDirectory() {
+  char directory[MAX_PATH] = "";
+  if ( !engine ) return false;
+#ifdef CLIENT_DLL
+  const char *gameDirectory = engine->GetGameDirectory();
+  if ( gameDirectory ) V_strncpy( directory, gameDirectory, sizeof(directory) );
+#else
+  engine->GetGameDir( directory, sizeof(directory) );
+#endif
+  V_StripTrailingSlash( directory );
+  return !Q_stricmp( V_UnqualifiedFileName( directory ), "garrysmod" );
+}
+
+static const char kGModMountDepotsFile[] = "cfg/mountdepots.txt";
+static const char kGModMountDepotsPathID[] = "DEFAULT_WRITE_PATH";
+
+static bool HL2SB_LoadMountDepots( KeyValues *settings ) {
+  return settings->LoadFromFile( filesystem, kGModMountDepotsFile, kGModMountDepotsPathID ) &&
+    !Q_stricmp( settings->GetName(), "gamedepotsystem" );
+}
+
+static bool HL2SB_DepotIncludesSource( const HL2SB_GameDepot &depot, const HL2SB_ContentSource &source ) {
+  return source.appID == depot.appID ||
+    ( Q_stricmp( depot.folder, source.folder.c_str() ) && HL2SB_GameFolderMatches( depot, source.folder.c_str() ) );
+}
+
+static bool HL2SB_MountDepotsSelectsSource( KeyValues *settings, const HL2SB_ContentSource &source ) {
+  if ( source.appID > 0 && settings->GetBool( source.folder.c_str() ) ) return true;
+  for ( int i = 0; i < ARRAYSIZE(s_GameDepots); ++i ) {
+    if ( HL2SB_DepotIncludesSource( s_GameDepots[i], source ) && settings->GetBool( s_GameDepots[i].folder ) )
+      return true;
+  }
+  return false;
+}
+
+static std::vector<std::string> HL2SB_LoadLegacyContentSelection( const std::vector<HL2SB_ContentSource> &sources ) {
   std::vector<std::string> selected;
+  FileHandle_t file = filesystem->Open( "gamecontent.txt", "r", "MOD" );
+  if ( file == FILESYSTEM_INVALID_HANDLE ) return selected;
   char line[128];
   while ( filesystem->ReadLine( line, sizeof(line), file ) ) {
     char *end = NULL;
     const long id = strtol( line, &end, 10 );
     if ( end != line && id > 0 ) {
-      const std::vector<HL2SB_ContentSource> sources = HL2SB_ContentSources();
       for ( size_t i = 0; i < sources.size(); ++i )
         if ( sources[i].appID == id ) selected.push_back( sources[i].folder );
     } else {
@@ -434,7 +486,22 @@ void HL2SB_MountSelectedGameContent() {
     }
   }
   filesystem->Close( file );
+  return selected;
+}
+
+void HL2SB_MountSelectedGameContent() {
   const std::vector<HL2SB_ContentSource> sources = HL2SB_ContentSources();
+  if ( HL2SB_IsGarrysModGameDirectory() ) {
+    KeyValuesAD settings( "gamedepotsystem" );
+    if ( HL2SB_LoadMountDepots( settings ) ) {
+      for ( size_t i = 0; i < sources.size(); ++i ) {
+        if ( HL2SB_MountDepotsSelectsSource( settings, sources[i] ) )
+          HL2SB_MountContentSource( sources[i] );
+      }
+      return;
+    }
+  }
+  const std::vector<std::string> selected = HL2SB_LoadLegacyContentSelection( sources );
   for ( size_t i = 0; i < sources.size(); ++i )
     for ( size_t j = 0; j < selected.size(); ++j )
       if ( !Q_stricmp( selected[j].c_str(), sources[i].folder.c_str() ) ) {
@@ -443,10 +510,8 @@ void HL2SB_MountSelectedGameContent() {
       }
 }
 
-int HL2SB_EngineSetContentMounted( lua_State *L ) {
-  const char *folder = luaL_checkstring( L, 1 );
-  const bool enabled = lua_toboolean( L, 2 ) != 0;
-  const std::vector<HL2SB_ContentSource> sources = HL2SB_ContentSources();
+static bool HL2SB_SetContentFolderMounted( const std::vector<HL2SB_ContentSource> &sources,
+                                           const char *folder, bool enabled ) {
   bool found = false;
   if ( enabled ) {
     for ( size_t i = 0; i < sources.size(); ++i )
@@ -477,9 +542,57 @@ int HL2SB_EngineSetContentMounted( lua_State *L ) {
     for ( size_t i = 0; i < sources.size(); ++i )
       if ( !Q_stricmp( folder, sources[i].folder.c_str() ) && HL2SB_ContentSourceMounted( sources[i].path ) ) found = false;
   }
-  lua_pushboolean( L, found );
+  return found;
+}
+
+int HL2SB_EngineSetContentMounted( lua_State *L ) {
+  const char *folder = luaL_checkstring( L, 1 );
+  const bool enabled = lua_toboolean( L, 2 ) != 0;
+  lua_pushboolean( L, HL2SB_SetContentFolderMounted( HL2SB_ContentSources(), folder, enabled ) );
   return 1;
 }
+
+#ifdef CLIENT_DLL
+int HL2SB_EngineSetMounted( lua_State *L ) {
+  const lua_Number requested = luaL_checknumber( L, 1 );
+  const bool enabled = lua_toboolean( L, 2 ) != 0;
+  if ( !HL2SB_IsGarrysModGameDirectory() || !( requested >= 1 && requested < static_cast<double>( INT_MAX ) + 1.0 ) )
+    return 0;
+  const int appID = static_cast<int>( requested );
+  const HL2SB_GameDepot *depot = NULL;
+  for ( int i = 0; i < ARRAYSIZE(s_GameDepots); ++i ) {
+    if ( appID == s_GameDepots[i].appID ) {
+      depot = &s_GameDepots[i];
+      break;
+    }
+  }
+  if ( !depot ) return 0;
+
+  const std::vector<HL2SB_ContentSource> sources = HL2SB_ContentSources();
+  KeyValuesAD settings( "gamedepotsystem" );
+  if ( !HL2SB_LoadMountDepots( settings ) ) {
+    settings->Clear();
+    settings->SetName( "gamedepotsystem" );
+    const std::vector<std::string> selected = HL2SB_LoadLegacyContentSelection( sources );
+    for ( size_t i = 0; i < selected.size(); ++i ) settings->SetInt( selected[i].c_str(), 1 );
+  }
+  if ( enabled ) {
+    settings->SetInt( depot->folder, 1 );
+  } else if ( KeyValues *selection = settings->FindKey( depot->folder ) ) {
+    settings->RemoveSubKey( selection );
+    selection->deleteThis();
+  }
+  if ( !settings->SaveToFile( filesystem, kGModMountDepotsFile, kGModMountDepotsPathID ) ) {
+    Warning( "Could not save %s\n", kGModMountDepotsFile );
+    return 0;
+  }
+  for ( size_t i = 0; i < sources.size(); ++i ) {
+    if ( HL2SB_DepotIncludesSource( *depot, sources[i] ) )
+      HL2SB_SetContentFolderMounted( sources, sources[i].folder.c_str(), HL2SB_MountDepotsSelectsSource( settings, sources[i] ) );
+  }
+  return 0;
+}
+#endif
 
 int HL2SB_EngineMountContentSource( lua_State *L ) {
   const char *requested = luaL_checkstring( L, 1 );
@@ -693,25 +806,25 @@ static int luasrc_resource_AddSingleFile (lua_State *L)
 	return 0;
 }
 
-// GMod's workshop variant: reference just queues "<id>.gma" into the same
-// downloadables table (multiplayer gate, and ids shorter than 3 characters
-// raise "Invalid input to resource.AddWorkshop").  Whether the receiving
+// GMod's workshop variant queues "<id>.gma" into the downloadables table.
+// Short IDs are ignored, with a diagnostic in strict Lua mode. Whether the receiving
 // client can mount the archive afterwards is that client's business -- here
 // it matters for local-listen play only, where the workshop copy is already
 // mounted from disk.
 static int luasrc_resource_AddWorkshop (lua_State *L)
 {
-	const char *pszId = luaL_checkstring( L, 1 );
-
-	if ( pszId == NULL || gpGlobals->maxClients <= 1 )
+	if ( gpGlobals->maxClients <= 1 )
 		return 0;
-
-	if ( strlen( pszId ) < 3 )
-		luaL_error( L, "Invalid input to resource.AddWorkshop" );
-
 	INetworkStringTable *pTable = networkstringtable->FindTable( "downloadables" );
 	if ( pTable == NULL )
 		return 0;
+
+	const char *pszId = luaL_checkstring( L, 1 );
+	if ( strlen( pszId ) < 3 )
+	{
+		HL2SB_ReportLuaStrictIssue( L, "Invalid input to resource.AddWorkshop" );
+		return 0;
+	}
 
 	char szPath[260];
 	Q_snprintf( szPath, sizeof( szPath ), "%s.gma", pszId );
@@ -1827,9 +1940,6 @@ static int lua_Warning (lua_State *L) {
   return 0;
 }
 
-// HL2SB (2026-09-21): local prototype on purpose (no header churn) -- the
-// collector lives in luamanager.cpp; ErrorNoHalt feeds it from here.
-void HL2SB_CollectLuaError( const char *pszError, const char *pszTraceback );
 
 //-----------------------------------------------------------------------------
 // HL2SB GMod compat: ErrorNoHalt( ... ) and ErrorNoHaltWithStack( ... ).
@@ -1861,7 +1971,7 @@ static int lua_ErrorNoHalt (lua_State *L) {
   // a traceback so the entry names its origin.
   luaL_traceback( L, L, szText, 1 );
   const char *pszReport = lua_tostring( L, -1 );
-  HL2SB_CollectLuaError( szText, pszReport );
+  HL2SB_DispatchLuaErrorHooks( L, szText, pszReport );
   lua_pop( L, 1 );
   return 0;
 }

@@ -40,6 +40,7 @@
 #include "lbaseplayer_shared.h"
 #include "lauxlib.h"
 #include "luamanager.h"
+#include "hl2sb_lua_errors.h"
 #include "mathlib/lvector.h"
 #include "mathlib/vmatrix.h"
 #include "mathlib/lvmatrix.h"
@@ -75,6 +76,12 @@ static void HL2SB_RegisterNetConstants( lua_State *L )
 // "don't touch headers for one consumer" rule).
 int luasrc_UTIL_TableToJSON( lua_State *L );
 int luasrc_UTIL_JSONToTable( lua_State *L );
+
+// HL2SB (2026-12-09): entity userdata test shared with the entity bindings
+// (local extern per the "don't touch headers for one consumer" rule) - the
+// recipient dispatch below has to tell a NULL / stale entity from a real one
+// without dereferencing an unrelated userdata.
+bool HL2SB_IsEntityUserdata( lua_State *L, int index );
 
 #ifdef CLIENT_DLL
 #include "c_baseentity.h"
@@ -185,6 +192,15 @@ static bf_read *Net_GetRead( void )
 #endif
 }
 
+static bf_read *Net_GetRead( lua_State *L, int requestedBits )
+{
+	bf_read *reader = Net_GetRead();
+	if ( reader && requestedBits > reader->GetNumBitsLeft() )
+		HL2SB_ReportLuaStrictIssue( L, "Trying to read more data (%i bit) than the net message has left (%i bits)!\n",
+			requestedBits, reader->GetNumBitsLeft() );
+	return reader;
+}
+
 static void Net_SetRead( bf_read *pRead )
 {
 #ifdef CLIENT_DLL
@@ -196,7 +212,7 @@ static void Net_SetRead( bf_read *pRead )
 
 static int net_ReadHeader( lua_State *L )
 {
-	bf_read *pRead = Net_GetRead();
+	bf_read *pRead = Net_GetRead( L, HL2SB_NET_HEADER_BITS );
 	if ( !pRead )
 	{
 		lua_pushinteger( L, 0 );
@@ -218,7 +234,7 @@ static int Net_UIntBitCount( lua_State *L, int arg )
 static int net_ReadUInt( lua_State *L )
 {
 	const int bits = Net_UIntBitCount( L, 1 );
-	bf_read *pRead = Net_GetRead();
+	bf_read *pRead = Net_GetRead( L, bits );
 	// ARC9 can calculate a zero-bit width for an empty attachment registry.
 	lua_pushinteger( L, pRead && bits ? static_cast<lua_Integer>( pRead->ReadUBitLong( bits ) ) : 0 );
 	return 1;
@@ -226,7 +242,7 @@ static int net_ReadUInt( lua_State *L )
 
 static int net_ReadString( lua_State *L )
 {
-	bf_read *pRead = Net_GetRead();
+	bf_read *pRead = Net_GetRead( L, 8 );
 	if ( !pRead )
 	{
 		lua_pushliteral( L, "" );
@@ -486,7 +502,7 @@ static void EnsureLuaNetHook()
 // net.ReadBit() -> int (0/1)
 static int net_ReadBit( lua_State *L )
 {
-	bf_read *pRead = Net_GetRead();
+	bf_read *pRead = Net_GetRead( L, 1 );
 	lua_pushinteger( L, pRead ? pRead->ReadOneBit() : 0 );
 	return 1;
 }
@@ -495,7 +511,7 @@ static int net_ReadBit( lua_State *L )
 static int net_ReadInt( lua_State *L )
 {
 	int bits = luaL_optint( L, 1, 32 );
-	bf_read *pRead = Net_GetRead();
+	bf_read *pRead = Net_GetRead( L, bits );
 	lua_pushinteger( L, pRead ? pRead->ReadSBitLong( bits ) : 0 );
 	return 1;
 }
@@ -503,7 +519,7 @@ static int net_ReadInt( lua_State *L )
 // net.ReadFloat() -> number
 static int net_ReadFloat( lua_State *L )
 {
-	bf_read *pRead = Net_GetRead();
+	bf_read *pRead = Net_GetRead( L, 32 );
 	lua_pushnumber( L, pRead ? pRead->ReadFloat() : 0.0f );
 	return 1;
 }
@@ -511,7 +527,7 @@ static int net_ReadFloat( lua_State *L )
 // net.ReadDouble() -> number
 static int net_ReadDouble( lua_State *L )
 {
-	bf_read *pRead = Net_GetRead();
+	bf_read *pRead = Net_GetRead( L, 64 );
 	if ( !pRead ) return 0;
 	double value = 0.0;
 	pRead->ReadBits( &value, 64 );
@@ -522,7 +538,7 @@ static int net_ReadDouble( lua_State *L )
 // net.ReadVector() -> Vector
 static int net_ReadMatrix( lua_State *L )
 {
-    bf_read *reader = Net_GetRead();
+    bf_read *reader = Net_GetRead( L, 512 );
     if ( !reader ) return 0;
     VMatrix matrix;
     for ( int row = 0; row < 4; ++row )
@@ -535,7 +551,7 @@ static int net_ReadMatrix( lua_State *L )
 static int net_ReadVector( lua_State *L )
 {
 	Vector v;
-	bf_read *pRead = Net_GetRead();
+	bf_read *pRead = Net_GetRead( L, 3 );
 	if ( pRead )
 		pRead->ReadBitVec3Coord( v );
 	else
@@ -547,7 +563,7 @@ static int net_ReadVector( lua_State *L )
 // net.ReadAngle() -> Angle
 static int net_ReadNormal( lua_State *L )
 {
-    bf_read *reader = Net_GetRead();
+    bf_read *reader = Net_GetRead( L, 3 );
     if (!reader) return 0;
     Vector value = vec3_origin;
     reader->ReadBitVec3Normal(value);
@@ -558,7 +574,7 @@ static int net_ReadNormal( lua_State *L )
 static int net_ReadAngle( lua_State *L )
 {
 	QAngle a;
-	bf_read *pRead = Net_GetRead();
+	bf_read *pRead = Net_GetRead( L, 3 );
 	if ( pRead )
 		pRead->ReadBitAngles( a );
 	else
@@ -581,7 +597,7 @@ static int net_ReadEntity( lua_State *L )
 
 static int net_ReadBool( lua_State *L )
 {
-	bf_read *pRead = Net_GetRead();
+	bf_read *pRead = Net_GetRead( L, 1 );
 	lua_pushboolean( L, pRead ? pRead->ReadOneBit() != 0 : false );
 	return 1;
 }
@@ -1390,9 +1406,20 @@ static void SendNetMessage( CRecipientFilter &filter )
 	g_netUnreliable = false;
 }
 
-// net.Send( ply|table ) - GMod accepts a single player or a table of players.
+// net.Send( ply|table|filter ) - reference behavior dispatches the recipient
+// argument by type and never raises for an entity that cannot receive:
+//   * no message started   : ignored, no error
+//   * table                : only valid players are added, everything else is
+//                            skipped silently
+//   * NULL / stale entity  : the message is cancelled, no error
+//   * entity, not a player : DevWarning + the message is cancelled
+//   * CRecipientFilter     : its recipients are used
+//   * anything else        : Lua type error
 static int net_Send( lua_State *L )
 {
+	if ( !g_netActive )
+		return 0;		// reference behavior: sending without Start is ignored
+
 	CRecipientFilter filter;
 
 	if ( lua_istable( L, 1 ) )
@@ -1401,14 +1428,46 @@ static int net_Send( lua_State *L )
 		for ( int i = 1; i <= n; i++ )
 		{
 			lua_rawgeti( L, 1, i );
-			if ( !lua_isnil( L, -1 ) )
-				filter.AddRecipient( luaL_checkplayer( L, -1 ) );
+			if ( HL2SB_IsEntityUserdata( L, -1 ) )
+			{
+				CBaseEntity *pEntity = lua_toentity( L, -1 );
+				if ( pEntity != NULL && pEntity->IsPlayer() )
+					filter.AddRecipient( static_cast<CBasePlayer *>( pEntity ) );
+			}
 			lua_pop( L, 1 );
 		}
 	}
+	else if ( luaL_testudata( L, 1, "CRecipientFilter" ) || luaL_testudata( L, 1, "CPASFilter" ) )
+	{
+		filter.CopyFrom( luaL_checkrecipientfilter( L, 1 ) );
+	}
+	else if ( HL2SB_IsEntityUserdata( L, 1 ) )
+	{
+		CBaseEntity *pEntity = lua_toentity( L, 1 );
+
+		if ( pEntity == NULL )
+		{
+			// reference behavior: a dropped / removed entity cancels the
+			// message instead of raising - addons hand net.Send the weapon's
+			// owner right after dropping the weapon.
+			g_netActive = false;
+			g_netUnreliable = false;
+			return 0;
+		}
+
+		if ( !pEntity->IsPlayer() )
+		{
+			DevWarning( "Warning! Trying to net.Send a message '%s' to a non-player!\n", g_netName.Get() );
+			g_netActive = false;
+			g_netUnreliable = false;
+			return 0;
+		}
+
+		filter.AddRecipient( static_cast<CBasePlayer *>( pEntity ) );
+	}
 	else
 	{
-		filter.AddRecipient( luaL_checkplayer( L, 1 ) );
+		return luaL_typerror( L, 1, "Entity" );
 	}
 
 	SendNetMessage( filter );
@@ -1522,7 +1581,7 @@ void HL2SB_LuaNetMessageReceived( edict_t *pEdict, bf_read &msg )
 // net.ReadBit() -> int (0/1)
 static int net_ReadBit( lua_State *L )
 {
-	bf_read *pRead = Net_GetRead();
+	bf_read *pRead = Net_GetRead( L, 1 );
 	lua_pushinteger( L, pRead ? pRead->ReadOneBit() : 0 );
 	return 1;
 }
@@ -1530,21 +1589,21 @@ static int net_ReadBit( lua_State *L )
 static int net_ReadInt( lua_State *L )
 {
 	int bits = luaL_optint( L, 1, 32 );
-	bf_read *pRead = Net_GetRead();
+	bf_read *pRead = Net_GetRead( L, bits );
 	lua_pushinteger( L, pRead ? pRead->ReadSBitLong( bits ) : 0 );
 	return 1;
 }
 
 static int net_ReadFloat( lua_State *L )
 {
-	bf_read *pRead = Net_GetRead();
+	bf_read *pRead = Net_GetRead( L, 32 );
 	lua_pushnumber( L, pRead ? pRead->ReadFloat() : 0.0f );
 	return 1;
 }
 
 static int net_ReadDouble( lua_State *L )
 {
-	bf_read *pRead = Net_GetRead();
+	bf_read *pRead = Net_GetRead( L, 64 );
 	if ( !pRead ) return 0;
 	double value = 0.0;
 	pRead->ReadBits( &value, 64 );
@@ -1554,7 +1613,7 @@ static int net_ReadDouble( lua_State *L )
 
 static int net_ReadMatrix( lua_State *L )
 {
-    bf_read *reader = Net_GetRead();
+    bf_read *reader = Net_GetRead( L, 512 );
     if ( !reader ) return 0;
     VMatrix matrix;
     for ( int row = 0; row < 4; ++row )
@@ -1567,7 +1626,7 @@ static int net_ReadMatrix( lua_State *L )
 static int net_ReadVector( lua_State *L )
 {
 	Vector v = vec3_origin;
-	bf_read *pRead = Net_GetRead();
+	bf_read *pRead = Net_GetRead( L, 3 );
 	if ( pRead )
 		pRead->ReadBitVec3Coord( v );
 	lua_pushvector( L, v );
@@ -1576,7 +1635,7 @@ static int net_ReadVector( lua_State *L )
 
 static int net_ReadNormal( lua_State *L )
 {
-    bf_read *reader = Net_GetRead();
+    bf_read *reader = Net_GetRead( L, 3 );
     if (!reader) return 0;
     Vector value = vec3_origin;
     reader->ReadBitVec3Normal(value);
@@ -1587,7 +1646,7 @@ static int net_ReadNormal( lua_State *L )
 static int net_ReadAngle( lua_State *L )
 {
 	QAngle a = vec3_angle;
-	bf_read *pRead = Net_GetRead();
+	bf_read *pRead = Net_GetRead( L, 3 );
 	if ( pRead )
 		pRead->ReadBitAngles( a );
 	lua_pushangle( L, a );
@@ -1607,7 +1666,7 @@ static int net_ReadEntity( lua_State *L )
 
 static int net_ReadBool( lua_State *L )
 {
-	bf_read *pRead = Net_GetRead();
+	bf_read *pRead = Net_GetRead( L, 1 );
 	lua_pushboolean( L, pRead ? pRead->ReadOneBit() != 0 : false );
 	return 1;
 }

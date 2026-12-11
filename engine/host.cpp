@@ -4673,10 +4673,10 @@ void Host_Init( bool bDedicated )
 
 		TRACEINIT( TextMessageInit(), TextMessageShutdown() );
 
-		HL2SB_DrawStartupProgress( 22, L"Initializing HUD" );
+		HL2SB_DrawStartupProgress( 22, L"Initializing client..." );
 		TRACEINIT( ClientDLL_Init(), ClientDLL_Shutdown() );
 
-		HL2SB_DrawStartupProgress( 55, L"Initializing renderer" );
+		HL2SB_DrawStartupProgress( 57, L"Initializing renderer..." );
 		TRACEINIT( SCR_Init(), SCR_Shutdown() );
 
 		TRACEINIT( R_Init(), R_Shutdown() ); 
@@ -4704,8 +4704,10 @@ void Host_Init( bool bDedicated )
 
 #ifndef SWDS
 	if ( !bDedicated )
-		HL2SB_DrawStartupProgress( 73, L"Loading configuration and audio" );
+		HL2SB_DrawStartupProgress( 67, L"Loading configuration..." );
 	Host_ReadConfiguration();
+	if ( !bDedicated )
+		HL2SB_DrawStartupProgress( 73, L"Initializing audio..." );
 	TRACEINIT( S_Init(), S_Shutdown() );
 #endif
 

@@ -1316,7 +1316,8 @@ void C_BaseAnimating::DelayedInitModelEffects( void )
 			for ( KeyValues *pSingleCable = pkvAllCables->GetFirstSubKey(); pSingleCable; pSingleCable = pSingleCable->GetNextKey() )
 			{
 				C_RopeKeyframe *pRope = C_RopeKeyframe::CreateFromKeyValues( this, pSingleCable );
-				m_Ropes.AddToTail( pRope );
+				if ( pRope )
+					m_Ropes.AddToTail( pRope );
 			}
 		}
 
@@ -2796,6 +2797,32 @@ static void PostThreadedBoneSetup()
 static bool g_bInThreadedBoneSetup;
 static bool g_bDoThreadedBoneSetup;
 
+#ifdef LUA_SDK
+static bool RequiresMainThreadBoneSetup( C_BaseAnimating *pEntity )
+{
+	extern bool HL2SB_HasBoneSetupCallbacks( C_BaseAnimating *pEntity );
+	extern bool HL2SB_HasBoneManipulations( CBaseEntity *pEntity );
+	// Render angles and origin can read the entity's Lua table even when it
+	// has no bone callbacks. Manipulated bones also stay on the main thread.
+	return pEntity->m_nTableReference >= 0 || HL2SB_HasBoneSetupCallbacks( pEntity ) ||
+		HL2SB_HasBoneManipulations( pEntity );
+}
+
+static bool HasWorldIKForBoneSetup( C_BaseAnimating *pEntity, bool bHasIK )
+{
+	if ( pEntity->IsRagdoll() || pEntity->IsModelScaled() )
+		return false;
+	if ( bHasIK )
+		return true;
+	if ( pEntity->m_EntClientFlags & ENTCLIENTFLAG_DONTUSEIK )
+		return false;
+
+	// An entity can allocate its first IK context during SetupBones.
+	const CStudioHdr *pHdr = pEntity->GetModelPtr();
+	return pHdr && pHdr->numikchains() > 0;
+}
+#endif
+
 void C_BaseAnimating::InitBoneSetupThreadPool()
 {
 }				 
@@ -2810,6 +2837,17 @@ void C_BaseAnimating::ThreadedBoneSetup()
 	if ( g_bDoThreadedBoneSetup )
 	{
 		int nCount = g_PreviousBoneSetups.Count();
+#ifdef LUA_SDK
+		for ( int i = nCount - 1; i >= 0; --i )
+		{
+			C_BaseAnimating *pEntity = g_PreviousBoneSetups[i];
+			// IK ground traces and attachment lookups can enter another
+			// entity's Lua even when this entity would otherwise be safe.
+			if ( RequiresMainThreadBoneSetup( pEntity ) || HasWorldIKForBoneSetup( pEntity, pEntity->m_pIk != NULL ) )
+				g_PreviousBoneSetups.FastRemove( i );
+		}
+		nCount = g_PreviousBoneSetups.Count();
+#endif
 		if ( nCount > 1 )
 		{
 			g_bInThreadedBoneSetup = true;
@@ -2826,6 +2864,12 @@ void C_BaseAnimating::ThreadedBoneSetup()
 bool C_BaseAnimating::SetupBones( matrix3x4_t *pBoneToWorldOut, int nMaxBones, int boneMask, float currentTime )
 {
 	VPROF_BUDGET( "C_BaseAnimating::SetupBones", VPROF_BUDGETGROUP_CLIENT_ANIMATION );
+
+#ifdef LUA_SDK
+	// A parallel job can request another entity's bones through an attachment.
+	if ( g_bInThreadedBoneSetup && RequiresMainThreadBoneSetup( this ) )
+		return false;
+#endif
 
 	//=============================================================================
 	// HPE_BEGIN:
@@ -2899,6 +2943,11 @@ bool C_BaseAnimating::SetupBones( matrix3x4_t *pBoneToWorldOut, int nMaxBones, i
 	if ( g_bInThreadedBoneSetup )
 	{
 		m_BoneSetupLock.Unlock();
+#ifdef LUA_SDK
+		MDLCACHE_CRITICAL_SECTION();
+		if ( HasWorldIKForBoneSetup( this, m_pIk != NULL ) )
+			return false;
+#endif
 	}
 
 	if ( m_iMostRecentModelBoneCounter != g_iModelBoneCounter )
@@ -3199,6 +3248,7 @@ bool C_BaseAnimating::ShouldDraw()
 }
 
 ConVar r_drawothermodels( "r_drawothermodels", "1", FCVAR_CHEAT, "0=Off, 1=Normal, 2=Wireframe" );
+static ConVar cl_showhitboxes( "cl_showhitboxes", "0", FCVAR_CHEAT, "Draw client hitboxes (1=all, 2=players only)" );
 
 //-----------------------------------------------------------------------------
 // Purpose: Draws the object
@@ -3363,6 +3413,13 @@ int C_BaseAnimating::DrawModel( int flags )
 				modelrender->ForcedMaterialOverride( NULL );
 			}
 		}
+	}
+
+	const int nShowHitboxes = cl_showhitboxes.GetInt();
+	if ( nShowHitboxes && ( nShowHitboxes < 2 || IsPlayer() ) && drawn &&
+		( flags & STUDIO_RENDER ) && !( flags & ( STUDIO_SHADOWDEPTHTEXTURE | STUDIO_SSAODEPTHTEXTURE ) ) )
+	{
+		DrawClientHitboxes();
 	}
 
 	// If we're visualizing our bboxes, draw them
@@ -4046,14 +4103,16 @@ void C_BaseAnimating::FireEvent( const Vector& origin, const QAngle& angles, int
 	// model scope only: the local world weapon's duplicate of the event is
 	// already suppressed by the HL2SB block in the AE_MUZZLEFLASH case, so
 	// first person ends up with exactly one flash.
-	extern bool HL2SB_ViewmodelFireAnimationEvent( C_BaseCombatWeapon *pWpn, const Vector &pos, const QAngle &ang, int event, const char *options );
+	extern bool HL2SB_ViewmodelFireAnimationEvent( C_BaseCombatWeapon *pWpn, C_BaseEntity *pSource, const Vector &pos, const QAngle &ang, int event, const char *options );
 
 	if ( IsViewModel() )
 	{
-		C_BasePlayer *pLocal = C_BasePlayer::GetLocalPlayer();
-		C_BaseCombatWeapon *pWpn = pLocal ? pLocal->GetActiveWeapon() : NULL;
-		if ( pWpn && HL2SB_ViewmodelFireAnimationEvent( pWpn, origin, angles, event, options ) )
-			return;		// the script disabled this event (wiki: return true)
+		if ( C_BaseViewModel *pViewModel = dynamic_cast<C_BaseViewModel *>( this ) )
+		{
+			C_BaseCombatWeapon *pWpn = pViewModel->GetOwningWeapon();
+			if ( HL2SB_ViewmodelFireAnimationEvent( pWpn, pViewModel, origin, angles, event, options ) )
+				return;		// the script disabled this event (wiki: return true)
+		}
 	}
 #endif
 

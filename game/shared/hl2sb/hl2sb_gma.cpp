@@ -7,11 +7,16 @@
 //   archive as a search path of its own and reads files on demand straight out
 //   of it - nothing is ever extracted to disk.
 //
-//   This file finds local archives and linked Workshop uploads, then calls filesystem->AddSearchPath()
+//   This file finds local archives and copied or linked Workshop uploads, then calls filesystem->AddSearchPath()
 //   for each archive on the MOD and GAME search paths; the ".gma" extension is
 //   routed to the pack-file mounter inside AddSearchPathInternal().  Mounting
 //   is idempotent (same archive + same path ID = no-op), so calling this from
 //   both realms and again on addon re-enable is safe and cheap.
+//
+//   Workshop downloads that are not stored as a plain archive arrive as
+//   "<ugcid>_legacy.bin"; those are decompressed once into
+//   <gamedir>/cache/workshop/<workshopid>.gma and mounted from there.
+
 //
 //===========================================================================//
 
@@ -20,15 +25,13 @@
 #include "utlstring.h"
 #include "utlvector.h"
 #include "tier0/icommandline.h"
+#include "tier1/lzmaDecoder.h"
+#include <stdio.h>
 #include "lua.hpp"
 #include <algorithm>
 #include <string>
 #include <vector>
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <sys/stat.h>
-#endif
+#include <set>
 
 #include "hl2sb_gma.h"
 
@@ -37,7 +40,7 @@ extern ConVar hl2sb_dev_msgs;
 
 #include "tier0/memdbgon.h"
 
-static bool IsWorkshopId( const char *name )
+bool HL2SB_IsWorkshopAddonId( const char *name )
 {
 	if ( !name || name[0] < '1' || name[0] > '9' )
 		return false;
@@ -52,98 +55,122 @@ static bool IsGmaName( const char *name )
 	return extension && !V_stricmp( extension, "gma" );
 }
 
-// Workshop content is stored beside the active game tree.
-static std::string LocalWorkshopRoot( const char *gameDirectory )
+static std::string WorkshopIdFromFileName( const std::string &name )
 {
-	if ( !gameDirectory || !V_IsAbsolutePath( gameDirectory ) )
+	if ( !IsGmaName( name.c_str() ) )
+		return std::string();
+	const std::string id = name.substr( 0, name.size() - 4 );
+	return HL2SB_IsWorkshopAddonId( id.c_str() ) ? id : std::string();
+}
+
+static std::string NormalizeGameDirectory( const char *directory )
+{
+	if ( !directory || !V_IsAbsolutePath( directory ) )
 		return std::string();
 
-	std::string path( gameDirectory );
+	std::string path( directory );
 	std::replace( path.begin(), path.end(), '\\', '/' );
 	const size_t last = path.find_last_not_of( '/' );
 	if ( last == std::string::npos )
 		return std::string();
 	path.resize( last + 1 );
-
-	const size_t separator = path.rfind( '/' );
-	if ( separator == std::string::npos )
-		return std::string();
-	return path.substr( 0, separator + 1 ) + "content/workshop/" + path.substr( separator + 1 );
+	return path;
 }
 
-static std::string CurrentLocalWorkshopRoot()
+static std::string CurrentGameDirectory()
 {
 	if ( !engine )
 		return std::string();
 #ifdef CLIENT_DLL
-	return LocalWorkshopRoot( engine->GetGameDirectory() );
+	return NormalizeGameDirectory( engine->GetGameDirectory() );
 #else
 	char gameDirectory[MAX_PATH] = { 0 };
 	engine->GetGameDir( gameDirectory, sizeof( gameDirectory ) );
-	return LocalWorkshopRoot( gameDirectory );
+	return NormalizeGameDirectory( gameDirectory );
 #endif
 }
 
-// The filesystem keeps the path used to mount a GMA, including its ID folder.
-// Keep the disabled-addon load guard scoped to this game's Workshop archives.
+struct WorkshopContentRoot
+{
+	std::string absolute;
+	std::string relative;
+};
+
+// Prefer the existing Workshop root when both layouts carry the same item.
+static std::vector<WorkshopContentRoot> LocalWorkshopRoots( const std::string &gameDirectory )
+{
+	const size_t separator = gameDirectory.rfind( '/' );
+	if ( separator == std::string::npos || separator + 1 == gameDirectory.size() )
+		return {};
+
+	const std::string base = gameDirectory.substr( 0, separator + 1 );
+	const std::string mod = gameDirectory.substr( separator + 1 );
+	const std::string workshop = "content/workshop/" + mod;
+	const std::string content = "content/" + mod;
+	return { { base + workshop, workshop }, { base + content, content } };
+}
+
+static std::string WorkshopIdUnderRoot( const std::string &path, const std::string &root, bool allowSubdirectory )
+{
+	if ( path.size() <= root.size() || path[root.size()] != '/' ||
+#ifdef _WIN32
+		V_strnicmp( path.c_str(), root.c_str(), root.size() ) != 0 )
+#else
+		path.compare( 0, root.size(), root ) != 0 )
+#endif
+		return std::string();
+
+	const size_t firstStart = root.size() + 1;
+	const size_t next = path.find( '/', firstStart );
+	const std::string first = path.substr( firstStart, next - firstStart );
+	if ( !allowSubdirectory || !HL2SB_IsWorkshopAddonId( first.c_str() ) || next == std::string::npos )
+		return WorkshopIdFromFileName( first );
+
+	const size_t archiveStart = next + 1;
+	const size_t archiveEnd = path.find( '/', archiveStart );
+	return IsGmaName( path.substr( archiveStart, archiveEnd - archiveStart ).c_str() ) ? first : std::string();
+}
+
+static std::string WorkshopIdForPath( const std::string &path, const std::string &gameDirectory,
+	const std::vector<WorkshopContentRoot> &roots, size_t &fileStart )
+{
+	const bool absolute = V_IsAbsolutePath( path.c_str() );
+	for ( const WorkshopContentRoot &root : roots )
+	{
+		const std::string &prefix = absolute ? root.absolute : root.relative;
+		const std::string id = WorkshopIdUnderRoot( path, prefix, true );
+		if ( !id.empty() )
+		{
+			fileStart = prefix.size() - root.relative.size();
+			return id;
+		}
+	}
+
+	if ( absolute && gameDirectory.empty() )
+		return std::string();
+	const std::string prefix = absolute ? gameDirectory + "/" : std::string();
+	fileStart = prefix.size();
+	std::string id = WorkshopIdUnderRoot( path, prefix + "addons", true );
+	if ( id.empty() )
+		id = WorkshopIdUnderRoot( path, prefix + "cache/workshop", false );
+	return id;
+}
+
+// Use the same paths and item IDs as mounting, including for files inside packs.
 bool HL2SB_IsDisabledWorkshopAddonPath( const char *path )
 {
 	if ( !path || !V_stristr( path, ".gma" ) )
 		return false;
 
-	const std::string root = CurrentLocalWorkshopRoot();
-	if ( root.empty() )
-		return false;
 	std::string normalized( path );
 	std::replace( normalized.begin(), normalized.end(), '\\', '/' );
-
-	const std::string relativeRoot = root.substr( root.rfind( "/content/workshop/" ) + 1 );
-	const std::string &prefix = V_IsAbsolutePath( path ) ? root : relativeRoot;
-	if ( normalized.size() <= prefix.size() || normalized[prefix.size()] != '/' ||
-#ifdef _WIN32
-		V_strnicmp( normalized.c_str(), prefix.c_str(), prefix.size() ) != 0 )
-#else
-		normalized.compare( 0, prefix.size(), prefix ) != 0 )
-#endif
-		return false;
-
-	const size_t idStart = prefix.size() + 1;
-	const size_t archiveStart = normalized.find( '/', idStart );
-	if ( archiveStart == std::string::npos )
-		return false;
-	const size_t innerStart = normalized.find( '/', archiveStart + 1 );
-	if ( innerStart == std::string::npos )
-		return false;
-
-	const std::string id = normalized.substr( idStart, archiveStart - idStart );
-	const std::string archive = normalized.substr( archiveStart + 1, innerStart - archiveStart - 1 );
-	return IsWorkshopId( id.c_str() ) && IsGmaName( archive.c_str() ) && HL2SB_IsAddonDisabled( id.c_str() );
+	const std::string gameDirectory = CurrentGameDirectory();
+	size_t fileStart;
+	const std::string id = WorkshopIdForPath( normalized, gameDirectory, LocalWorkshopRoots( gameDirectory ), fileStart );
+	return !id.empty() && HL2SB_IsWorkshopAddonDisabled( id.c_str() );
 }
 
-// An explicitly linked directory or archive is an installation. Ordinary
-// downloads in the catalog are still only cached unless installed in addons/.
-static bool IsWorkshopLink( const std::string &path )
-{
-#ifdef _WIN32
-	wchar_t widePath[MAX_PATH];
-	if ( !V_UTF8ToUnicode( path.c_str(), widePath, sizeof( widePath ) ) )
-		return false;
-	std::replace( widePath, widePath + wcslen( widePath ), L'/', L'\\' );
-
-	WIN32_FIND_DATAW data;
-	HANDLE find = FindFirstFileW( widePath, &data );
-	if ( find == INVALID_HANDLE_VALUE )
-		return false;
-	FindClose( find );
-	return ( data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ) != 0 &&
-		( data.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT || data.dwReserved0 == IO_REPARSE_TAG_SYMLINK );
-#else
-	struct stat data;
-	return lstat( path.c_str(), &data ) == 0 && S_ISLNK( data.st_mode );
-#endif
-}
-
-static void CollectGmas( const char *directory, CUtlVector< CUtlString > &archives, bool checkDisabled, bool linkedFilesOnly = false )
+static void CollectGmas( const char *directory, CUtlVector< CUtlString > &archives, bool checkDisabled )
 {
 	char pattern[MAX_PATH];
 	const int length = V_snprintf( pattern, sizeof( pattern ), "%s/*.gma", directory );
@@ -156,13 +183,316 @@ static void CollectGmas( const char *directory, CUtlVector< CUtlString > &archiv
 		if ( pszFound[0] != '.' && !filesystem->FindIsDirectory( hFind ) && IsGmaName( pszFound ) )
 		{
 			std::string name( pszFound );
-			if ( !checkDisabled || !HL2SB_IsAddonDisabled( name.substr( 0, name.size() - 4 ).c_str() ) )
+			const std::string key = name.substr( 0, name.size() - 4 );
+			const bool disabled = checkDisabled && ( HL2SB_IsWorkshopAddonId( key.c_str() ) ?
+				HL2SB_IsWorkshopAddonDisabled( key.c_str() ) : HL2SB_IsAddonDisabled( key.c_str() ) );
+			if ( !disabled )
 			{
 				char path[MAX_PATH];
 				const int pathLength = V_snprintf( path, sizeof( path ), "%s/%s", directory, name.c_str() );
-				if ( pathLength >= 0 && pathLength < (int)sizeof( path ) &&
-					( !linkedFilesOnly || IsWorkshopLink( path ) ) )
+				if ( pathLength >= 0 && pathLength < (int)sizeof( path ) )
 					archives.AddToTail( CUtlString( path ) );
+			}
+		}
+		pszFound = filesystem->FindNext( hFind );
+	}
+	if ( hFind != FILESYSTEM_INVALID_FIND_HANDLE )
+		filesystem->FindClose( hFind );
+}
+
+//-----------------------------------------------------------------------------
+// HL2SB: Workshop downloads that are not stored as a plain archive.
+//
+// Some Workshop uploads arrive as "<ugcid>_legacy.bin": the addon archive
+// wrapped in a classic LZMA-alone stream (one properties byte, a 32-bit
+// dictionary size, a 64-bit uncompressed size, then the raw LZMA data).
+// Reference behavior: the archive is decompressed once into
+// <gamedir>/cache/workshop/<workshopid>.gma and mounted from there, so the
+// pack file itself never has to know about compression.
+//
+// Everything below goes through the filesystem interface and the engine's own
+// stream decoder, so it behaves the same on every platform.
+//-----------------------------------------------------------------------------
+static bool IsLegacyBinName( const char *name )
+{
+	static const char kSuffix[] = "_legacy.bin";
+	const size_t kSuffixLength = sizeof( kSuffix ) - 1;
+
+	if ( !name )
+		return false;
+
+	const size_t length = strlen( name );
+	return length > kSuffixLength && !V_stricmp( name + length - kSuffixLength, kSuffix );
+}
+
+// LZMA-alone header: properties (1) + dictionary size (4) + size (8).
+static const int kLegacyBinHeaderSize = 13;
+// What the stream decoder expects in front of the properties: two version
+// bytes and a 16-bit properties size.
+static const int kLegacyBinPrefixSize = 9;
+static const int kLegacyBinBufferSize = 64 * 1024;
+
+static bool ParseLegacyBinHeader( const unsigned char *pRaw, int nBytes, unsigned char *pProperties, uint64 *pUncompressedSize )
+{
+	if ( !pRaw || !pProperties || !pUncompressedSize || nBytes < kLegacyBinHeaderSize )
+		return false;
+
+	// lc/lp/pb packed into one byte; anything above this is not LZMA.
+	if ( pRaw[0] >= 9 * 5 * 5 )
+		return false;
+
+	const uint32 nDictionarySize = (uint32)pRaw[1] | ( (uint32)pRaw[2] << 8 ) |
+		( (uint32)pRaw[3] << 16 ) | ( (uint32)pRaw[4] << 24 );
+	if ( nDictionarySize < ( 1u << 12 ) )
+		return false;
+
+	uint64 nSize = 0;
+	for ( int i = 0; i < 8; ++i )
+		nSize |= (uint64)pRaw[5 + i] << ( 8 * i );
+
+	// The stream decoder works on 32-bit sizes; the reference behavior refuses
+	// anything larger than that.
+	if ( nSize == 0 || nSize > 0xFFFFFFFFull )
+		return false;
+
+	memcpy( pProperties, pRaw, 5 );
+	*pUncompressedSize = nSize;
+	return true;
+}
+
+static std::string WorkshopCacheArchivePath( const char *pszAddonId )
+{
+	const std::string gameDirectory = CurrentGameDirectory();
+	if ( gameDirectory.empty() || !pszAddonId || !pszAddonId[0] )
+		return std::string();
+
+	return gameDirectory + "/cache/workshop/" + pszAddonId + ".gma";
+}
+
+// A cached archive is only reused when it is complete and really is a GMA.
+static bool IsExtractedWorkshopArchive( const char *pszPath, uint64 nExpectedSize )
+{
+	if ( !filesystem || !pszPath )
+		return false;
+
+	FileHandle_t file = filesystem->Open( pszPath, "rb" );
+	if ( file == FILESYSTEM_INVALID_HANDLE )
+		return false;
+
+	const int64 nSize = filesystem->Size( file );
+	unsigned char magic[4] = { 0, 0, 0, 0 };
+	const int nBytes = filesystem->Read( magic, sizeof( magic ), file );
+	filesystem->Close( file );
+
+	return nSize == (int64)nExpectedSize && nBytes == (int)sizeof( magic ) && !memcmp( magic, "GMAD", 4 );
+}
+
+// Decompresses through a temporary file, so a half written archive is never
+// mounted by the other realm.
+static bool ExtractLegacyWorkshopBin( const char *pszSource, const char *pszDestination,
+	const unsigned char *pProperties, uint64 nUncompressedSize )
+{
+	if ( !filesystem || !pszSource || !pszDestination )
+		return false;
+
+	FileHandle_t hSource = filesystem->Open( pszSource, "rb" );
+	if ( hSource == FILESYSTEM_INVALID_HANDLE )
+		return false;
+
+	const int64 nSourceSize = filesystem->Size( hSource );
+	if ( nSourceSize <= kLegacyBinHeaderSize )
+	{
+		filesystem->Close( hSource );
+		return false;
+	}
+
+	unsigned char rawHeader[kLegacyBinHeaderSize];
+	if ( filesystem->Read( rawHeader, sizeof( rawHeader ), hSource ) != (int)sizeof( rawHeader ) )
+	{
+		filesystem->Close( hSource );
+		return false;
+	}
+
+	char szTemporary[MAX_PATH];
+	if ( V_snprintf( szTemporary, sizeof( szTemporary ), "%s.tmp", pszDestination ) < 0 )
+	{
+		filesystem->Close( hSource );
+		return false;
+	}
+
+	FileHandle_t hDestination = filesystem->Open( szTemporary, "wb" );
+	if ( hDestination == FILESYSTEM_INVALID_HANDLE )
+	{
+		filesystem->Close( hSource );
+		return false;
+	}
+
+	const int64 nStreamSize = nSourceSize - kLegacyBinHeaderSize;
+
+	CLZMAStream stream;
+	stream.InitZIPHeader( (unsigned int)( nStreamSize + kLegacyBinPrefixSize ), (unsigned int)nUncompressedSize );
+
+	unsigned char *pInput = new unsigned char[kLegacyBinBufferSize];
+	unsigned char *pOutput = new unsigned char[kLegacyBinBufferSize];
+
+	bool bResult = true;
+	bool bPrefixPending = true;
+	unsigned int nInputAvailable = 0;
+	int64 nWritten = 0;
+
+	while ( bResult && nWritten < (int64)nUncompressedSize )
+	{
+		if ( bPrefixPending )
+		{
+			// Two version bytes and a 16-bit properties size in front of the
+			// five property bytes; the buffer is empty at this point.
+			pInput[0] = 0;
+			pInput[1] = 0;
+			pInput[2] = 5;
+			pInput[3] = 0;
+			memcpy( pInput + 4, pProperties, 5 );
+			nInputAvailable = kLegacyBinPrefixSize;
+			bPrefixPending = false;
+		}
+
+		if ( nInputAvailable < (unsigned int)kLegacyBinBufferSize )
+		{
+			const int nRead = filesystem->Read( pInput + nInputAvailable,
+				(int)( kLegacyBinBufferSize - nInputAvailable ), hSource );
+			if ( nRead < 0 )
+			{
+				bResult = false;
+				break;
+			}
+			nInputAvailable += (unsigned int)nRead;
+		}
+
+		unsigned int nConsumed = 0;
+		unsigned int nProduced = 0;
+		if ( !stream.Read( pInput, nInputAvailable, pOutput, (unsigned int)kLegacyBinBufferSize, nConsumed, nProduced ) ||
+			nConsumed > nInputAvailable )
+		{
+			bResult = false;
+			break;
+		}
+
+		if ( nConsumed > 0 && nConsumed < nInputAvailable )
+			memmove( pInput, pInput + nConsumed, nInputAvailable - nConsumed );
+		nInputAvailable -= nConsumed;
+
+		if ( nProduced > 0 )
+		{
+			if ( filesystem->Write( pOutput, (int)nProduced, hDestination ) != (int)nProduced )
+			{
+				bResult = false;
+				break;
+			}
+			nWritten += nProduced;
+		}
+
+		// No progress means the stream ended before the declared size.
+		if ( nConsumed == 0 && nProduced == 0 )
+			bResult = false;
+	}
+
+	delete [] pInput;
+	delete [] pOutput;
+
+	filesystem->Close( hDestination );
+	filesystem->Close( hSource );
+
+	if ( !bResult || nWritten != (int64)nUncompressedSize || !IsExtractedWorkshopArchive( szTemporary, nUncompressedSize ) )
+	{
+		filesystem->RemoveFile( szTemporary );
+		return false;
+	}
+
+	// Another realm may have produced the same archive in the meantime.
+	if ( rename( szTemporary, pszDestination ) != 0 )
+	{
+		const bool bAlreadyThere = IsExtractedWorkshopArchive( pszDestination, nUncompressedSize );
+		filesystem->RemoveFile( szTemporary );
+		return bAlreadyThere;
+	}
+
+	return true;
+}
+
+static bool EnsureWorkshopArchive( const char *pszSource, const char *pszDestination )
+{
+	if ( !filesystem || !pszSource || !pszDestination )
+		return false;
+
+	unsigned char properties[5] = { 0, 0, 0, 0, 0 };
+	uint64 nUncompressedSize = 0;
+
+	FileHandle_t hSource = filesystem->Open( pszSource, "rb" );
+	if ( hSource == FILESYSTEM_INVALID_HANDLE )
+		return false;
+
+	unsigned char rawHeader[kLegacyBinHeaderSize];
+	const int nBytes = filesystem->Read( rawHeader, sizeof( rawHeader ), hSource );
+	filesystem->Close( hSource );
+
+	if ( !ParseLegacyBinHeader( rawHeader, nBytes, properties, &nUncompressedSize ) )
+	{
+		Warning( "[HL2SB] workshop: '%s' is not a readable legacy Workshop archive\n", pszSource );
+		return false;
+	}
+
+	// Reuse the cached archive while it still matches the download.
+	if ( IsExtractedWorkshopArchive( pszDestination, nUncompressedSize ) &&
+		filesystem->GetFileTime( pszDestination ) >= filesystem->GetFileTime( pszSource ) )
+	{
+		return true;
+	}
+
+	const std::string destination( pszDestination );
+	const size_t separator = destination.rfind( '/' );
+	if ( separator != std::string::npos )
+		filesystem->CreateDirHierarchy( destination.substr( 0, separator ).c_str() );
+
+	if ( hl2sb_dev_msgs.GetBool() )
+		Msg( "[HL2SB] workshop: extracting '%s' (%llu bytes)\n", pszSource, (unsigned long long)nUncompressedSize );
+
+	if ( !ExtractLegacyWorkshopBin( pszSource, pszDestination, properties, nUncompressedSize ) )
+	{
+		Warning( "[HL2SB] workshop: could not extract '%s'\n", pszSource );
+		return false;
+	}
+
+	return true;
+}
+
+static void CollectLegacyWorkshopBins( const char *directory, const char *pszAddonId, CUtlVector< CUtlString > &archives )
+{
+	if ( !filesystem || !pszAddonId || !HL2SB_IsWorkshopAddonId( pszAddonId ) )
+		return;
+
+	char pattern[MAX_PATH];
+	const int length = V_snprintf( pattern, sizeof( pattern ), "%s/*_legacy.bin", directory );
+	if ( length < 0 || length >= (int)sizeof( pattern ) )
+		return;
+
+	const std::string destination = WorkshopCacheArchivePath( pszAddonId );
+	if ( destination.empty() )
+		return;
+
+	bool bAdded = false;
+
+	FileFindHandle_t hFind = FILESYSTEM_INVALID_FIND_HANDLE;
+	const char *pszFound = filesystem->FindFirstEx( pattern, V_IsAbsolutePath( directory ) ? NULL : "MOD", &hFind );
+	while ( pszFound )
+	{
+		if ( pszFound[0] != '.' && !filesystem->FindIsDirectory( hFind ) && IsLegacyBinName( pszFound ) && !bAdded )
+		{
+			char path[MAX_PATH];
+			const int pathLength = V_snprintf( path, sizeof( path ), "%s/%s", directory, pszFound );
+			if ( pathLength >= 0 && pathLength < (int)sizeof( path ) &&
+				EnsureWorkshopArchive( path, destination.c_str() ) )
+			{
+				archives.AddToTail( CUtlString( destination.c_str() ) );
+				bAdded = true;
 			}
 		}
 		pszFound = filesystem->FindNext( hFind );
@@ -176,14 +506,45 @@ static void CollectWorkshopAddonGmas( const char *id, CUtlVector< CUtlString > &
 	char directory[sizeof( "addons/" ) + 20];
 	V_snprintf( directory, sizeof( directory ), "addons/%s", id );
 	CollectGmas( directory, archives, false );
+	CollectLegacyWorkshopBins( directory, id, archives );
 }
 
-static void CollectLinkedWorkshopGmas( const std::string &root, const char *id, CUtlVector< CUtlString > &archives )
+static std::string FindFlatWorkshopArchive( const std::string &root, const std::string &id )
 {
-	if ( !root.empty() )
+	const std::string path = root + "/" + id + ".gma";
+	if ( path.size() >= MAX_PATH )
+		return std::string();
+	if ( filesystem->FileExists( path.c_str() ) && !filesystem->IsDirectory( path.c_str() ) )
+		return path;
+
+	// Preserve the actual extension spelling on case-sensitive filesystems.
+	std::string archive;
+	const std::string pattern = root + "/" + id + ".*";
+	FileFindHandle_t find = FILESYSTEM_INVALID_FIND_HANDLE;
+	for ( const char *name = filesystem->FindFirst( pattern.c_str(), &find ); name; name = filesystem->FindNext( find ) )
 	{
-		const std::string directory = root + "/" + id;
-		CollectGmas( directory.c_str(), archives, false, !IsWorkshopLink( directory ) );
+		if ( !filesystem->FindIsDirectory( find ) && WorkshopIdFromFileName( name ) == id &&
+			( archive.empty() || name < archive ) )
+			archive = name;
+	}
+	if ( find != FILESYSTEM_INVALID_FIND_HANDLE )
+		filesystem->FindClose( find );
+
+	return archive.empty() ? archive : root + "/" + archive;
+}
+
+static void CollectExternalWorkshopGmas( const WorkshopContentRoot &root, const std::string &id,
+	CUtlVector< CUtlString > &archives )
+{
+	const std::string directory = root.absolute + "/" + id;
+	const int previousCount = archives.Count();
+	CollectGmas( directory.c_str(), archives, false );
+	CollectLegacyWorkshopBins( directory.c_str(), id.c_str(), archives );
+	if ( archives.Count() == previousCount )
+	{
+		const std::string archive = FindFlatWorkshopArchive( root.absolute, id );
+		if ( !archive.empty() )
+			archives.AddToTail( CUtlString( archive.c_str() ) );
 	}
 }
 
@@ -196,7 +557,7 @@ struct MountedWorkshopArchive
 
 static std::vector<MountedWorkshopArchive> GetMountedWorkshopArchives( const char *pathId = "GAME" );
 
-static std::vector<std::string> FindWorkshopIds( const std::string &directory, const char *pathId )
+static std::vector<std::string> FindWorkshopIds( const std::string &directory, const char *pathId, bool includeFlatArchives = false )
 {
 	std::vector<std::string> ids;
 	const std::string pattern = directory + "/*";
@@ -207,8 +568,17 @@ static std::vector<std::string> FindWorkshopIds( const std::string &directory, c
 	for ( const char *name = filesystem->FindFirstEx( pattern.c_str(), pathId, &find ); name;
 		name = filesystem->FindNext( find ) )
 	{
-		if ( IsWorkshopId( name ) && filesystem->FindIsDirectory( find ) )
-			ids.push_back( name );
+		if ( filesystem->FindIsDirectory( find ) )
+		{
+			if ( HL2SB_IsWorkshopAddonId( name ) )
+				ids.push_back( name );
+		}
+		else if ( includeFlatArchives )
+		{
+			const std::string id = WorkshopIdFromFileName( name );
+			if ( !id.empty() )
+				ids.push_back( id );
+		}
 	}
 	if ( find != FILESYSTEM_INVALID_FIND_HANDLE )
 		filesystem->FindClose( find );
@@ -220,19 +590,23 @@ static std::vector<std::string> FindWorkshopIds( const std::string &directory, c
 
 bool HL2SB_IsWorkshopAddonDirectory( const char *name )
 {
-	if ( !filesystem || !IsWorkshopId( name ) )
+	if ( !filesystem || !HL2SB_IsWorkshopAddonId( name ) )
 		return false;
 
 	CUtlVector< CUtlString > archives;
 	CollectWorkshopAddonGmas( name, archives );
-	if ( archives.IsEmpty() )
-		CollectLinkedWorkshopGmas( CurrentLocalWorkshopRoot(), name, archives );
+	for ( const WorkshopContentRoot &root : LocalWorkshopRoots( CurrentGameDirectory() ) )
+	{
+		if ( !archives.IsEmpty() )
+			break;
+		CollectExternalWorkshopGmas( root, name, archives );
+	}
 	return !archives.IsEmpty();
 }
 
 void HL2SB_UnmountWorkshopAddon( const char *name )
 {
-	if ( !filesystem || !IsWorkshopId( name ) )
+	if ( !filesystem || !HL2SB_IsWorkshopAddonId( name ) )
 		return;
 
 	// The archive can still be mounted after its link has been removed from disk.
@@ -254,30 +628,43 @@ void HL2SB_UnmountWorkshopAddon( const char *name )
 
 void HL2SB_MountGMAAddons()
 {
-	if ( !filesystem || CommandLine()->FindParm( "-noaddons" ) != 0 )
+	if ( !filesystem )
 		return;
 
 	CUtlVector< CUtlString > archives;
-	CollectGmas( "addons", archives, true );
+	if ( !CommandLine()->HasParm( "-noaddons" ) )
+		CollectGmas( "addons", archives, true );
 	if ( CommandLine()->FindParm( "-noworkshop" ) == 0 )
 	{
-		const std::string root = CurrentLocalWorkshopRoot();
-		std::vector<std::string> addonIdsWithArchives;
+		std::set<std::string> selectedIds;
+		for ( int i = 0; i < archives.Count(); ++i )
+		{
+			const std::string id = WorkshopIdFromFileName( V_UnqualifiedFileName( archives[i].String() ) );
+			if ( !id.empty() )
+				selectedIds.insert( id );
+		}
+
 		for ( const std::string &id : FindWorkshopIds( "addons", "MOD" ) )
 		{
-			if ( HL2SB_IsAddonDisabled( id.c_str() ) )
+			if ( selectedIds.count( id ) || HL2SB_IsWorkshopAddonDisabled( id.c_str() ) )
 				continue;
 			const int previousCount = archives.Count();
 			CollectWorkshopAddonGmas( id.c_str(), archives );
 			if ( archives.Count() != previousCount )
-				addonIdsWithArchives.push_back( id );
+				selectedIds.insert( id );
 		}
 
-		for ( const std::string &id : FindWorkshopIds( root, NULL ) )
+		for ( const WorkshopContentRoot &root : LocalWorkshopRoots( CurrentGameDirectory() ) )
 		{
-			if ( !std::binary_search( addonIdsWithArchives.begin(), addonIdsWithArchives.end(), id ) &&
-				!HL2SB_IsAddonDisabled( id.c_str() ) )
-				CollectLinkedWorkshopGmas( root, id.c_str(), archives );
+			for ( const std::string &id : FindWorkshopIds( root.absolute, NULL, true ) )
+			{
+				if ( selectedIds.count( id ) || HL2SB_IsWorkshopAddonDisabled( id.c_str() ) )
+					continue;
+				const int previousCount = archives.Count();
+				CollectExternalWorkshopGmas( root, id, archives );
+				if ( archives.Count() != previousCount )
+					selectedIds.insert( id );
+			}
 		}
 	}
 
@@ -326,8 +713,8 @@ void HL2SB_MountGMAAddons()
 static std::vector<MountedWorkshopArchive> GetMountedWorkshopArchives( const char *pathId )
 {
 	std::vector<MountedWorkshopArchive> archives;
-	const std::string root = CurrentLocalWorkshopRoot();
-	const size_t contentPrefixPosition = root.rfind( "/content/workshop/" );
+	const std::string gameDirectory = CurrentGameDirectory();
+	const std::vector<WorkshopContentRoot> roots = LocalWorkshopRoots( gameDirectory );
 	const int size = filesystem->GetSearchPath( pathId, true, NULL, 0 );
 	if ( size <= 0 )
 		return archives;
@@ -350,27 +737,9 @@ static std::vector<MountedWorkshopArchive> GetMountedWorkshopArchives( const cha
 		if ( !IsGmaName( path.c_str() ) )
 			continue;
 
-		const size_t archiveSlash = path.rfind( '/' );
-		if ( archiveSlash == std::string::npos || archiveSlash == 0 )
-			continue;
-		const size_t parentSlash = path.rfind( '/', archiveSlash - 1 );
-		if ( parentSlash == std::string::npos )
-			continue;
 		size_t fileStart;
-		if ( parentSlash >= 7 && !V_strnicmp( path.c_str() + parentSlash - 7, "/addons", 7 ) )
-			fileStart = parentSlash - 6;
-		else if ( !root.empty() && parentSlash == root.size() && contentPrefixPosition != std::string::npos &&
-#ifdef _WIN32
-			!V_strnicmp( path.c_str(), root.c_str(), root.size() ) )
-#else
-			path.compare( 0, parentSlash, root ) == 0 )
-#endif
-			fileStart = contentPrefixPosition + 1;
-		else
-			continue;
-
-		const std::string id = path.substr( parentSlash + 1, archiveSlash - parentSlash - 1 );
-		if ( IsWorkshopId( id.c_str() ) )
+		const std::string id = WorkshopIdForPath( path, gameDirectory, roots, fileStart );
+		if ( !id.empty() )
 			archives.push_back( { path, id, fileStart } );
 	}
 	return archives;
@@ -408,66 +777,85 @@ struct LocalWorkshopItem
 {
 	uint64 size;
 	time_t updated;
-	bool installed;
 	std::string file;
 };
 
-static bool ReadWorkshopItem( const std::string &root, const char *id, LocalWorkshopItem *item )
+static bool ReadWorkshopArchive( const std::string &archive, size_t fileStart, LocalWorkshopItem *item )
 {
-	const std::string directory = root + "/" + id;
-	const std::string pattern = directory + "/*";
-	if ( pattern.size() >= MAX_PATH )
+	if ( archive.size() >= MAX_PATH )
 		return false;
 
-	FileFindHandle_t find = FILESYSTEM_INVALID_FIND_HANDLE;
-	const bool linkedDirectory = item && IsWorkshopLink( directory );
-	bool hasArchive = false;
-	for ( const char *name = filesystem->FindFirst( pattern.c_str(), &find ); name; name = filesystem->FindNext( find ) )
+	FileHandle_t file = filesystem->Open( archive.c_str(), "rb" );
+	if ( file == FILESYSTEM_INVALID_HANDLE )
+		return false;
+
+	unsigned char header[kLegacyBinHeaderSize];
+	const int bytes = filesystem->Read( header, sizeof( header ), file );
+	const unsigned int archiveSize = filesystem->Size( file );
+	filesystem->Close( file );
+
+	unsigned char properties[5] = { 0, 0, 0, 0, 0 };
+	uint64 nUncompressedSize = 0;
+	const bool plain = bytes >= 5 && archiveSize >= 22 && !memcmp( header, "GMAD", 4 ) &&
+		header[4] >= 1 && header[4] <= 3;
+	const bool legacy = IsLegacyBinName( archive.c_str() ) &&
+		ParseLegacyBinHeader( header, bytes, properties, &nUncompressedSize );
+	if ( !plain && !legacy )
+		return false;
+
+	if ( item )
 	{
-		if ( name[0] == '.' || !IsGmaName( name ) || filesystem->FindIsDirectory( find ) )
-			continue;
-
-		const std::string archive = directory + "/" + name;
-		if ( archive.size() >= MAX_PATH )
-			continue;
-
-		FileHandle_t file = filesystem->Open( archive.c_str(), "rb" );
-		if ( file == FILESYSTEM_INVALID_HANDLE )
-			continue;
-
-		unsigned char header[5];
-		const int bytes = filesystem->Read( header, sizeof( header ), file );
-		const unsigned int archiveSize = filesystem->Size( file );
-		filesystem->Close( file );
-		if ( bytes != (int)sizeof( header ) || archiveSize < 22 || memcmp( header, "GMAD", 4 ) ||
-			header[4] < 1 || header[4] > 3 )
-			continue;
-
-		hasArchive = true;
-		if ( !item )
-			break;
-		if ( linkedDirectory || IsWorkshopLink( archive ) )
-		{
-			if ( !item->installed )
-				item->file = archive.substr( root.rfind( "/content/workshop/" ) + 1 );
-			item->installed = true;
-		}
+		if ( item->file.empty() )
+			item->file = archive.substr( fileStart );
 		item->size += archiveSize;
 		const time_t updated = filesystem->GetFileTime( archive.c_str() );
 		if ( updated > item->updated )
 			item->updated = updated;
 	}
+	return true;
+}
+
+static bool ReadWorkshopItem( const WorkshopContentRoot &root, const std::string &id, LocalWorkshopItem *item )
+{
+	const size_t fileStart = root.absolute.size() - root.relative.size();
+	const std::string directory = root.absolute + "/" + id;
+	const std::string pattern = directory + "/*";
+	if ( pattern.size() >= MAX_PATH )
+		return false;
+
+	FileFindHandle_t find = FILESYSTEM_INVALID_FIND_HANDLE;
+	bool hasArchive = false;
+	for ( const char *name = filesystem->FindFirst( pattern.c_str(), &find ); name; name = filesystem->FindNext( find ) )
+	{
+		if ( name[0] == '.' || filesystem->FindIsDirectory( find ) || ( !IsGmaName( name ) && !IsLegacyBinName( name ) ) )
+			continue;
+
+		if ( ReadWorkshopArchive( directory + "/" + name, fileStart, item ) )
+		{
+			hasArchive = true;
+			if ( !item )
+				break;
+		}
+	}
 	if ( find != FILESYSTEM_INVALID_FIND_HANDLE )
 		filesystem->FindClose( find );
-	return hasArchive;
+
+	if ( hasArchive )
+		return true;
+	const std::string flatArchive = FindFlatWorkshopArchive( root.absolute, id );
+	return !flatArchive.empty() && ReadWorkshopArchive( flatArchive, fileStart, item );
 }
 
 bool HL2SB_HasLocalWorkshopContent( const char *gameDirectory, const char *id )
 {
-	if ( !filesystem || !IsWorkshopId( id ) )
+	if ( !filesystem || !HL2SB_IsWorkshopAddonId( id ) )
 		return false;
-	const std::string root = LocalWorkshopRoot( gameDirectory );
-	return !root.empty() && ReadWorkshopItem( root, id, NULL );
+	for ( const WorkshopContentRoot &root : LocalWorkshopRoots( NormalizeGameDirectory( gameDirectory ) ) )
+	{
+		if ( ReadWorkshopItem( root, id, NULL ) )
+			return true;
+	}
+	return false;
 }
 
 void HL2SB_PushLocalWorkshopContent( lua_State *L, const char *gameDirectory )
@@ -476,30 +864,32 @@ void HL2SB_PushLocalWorkshopContent( lua_State *L, const char *gameDirectory )
 	if ( !filesystem )
 		return;
 
-	const std::string root = LocalWorkshopRoot( gameDirectory );
+	std::set<std::string> reportedIds, mountedIds;
+	for ( const MountedWorkshopArchive &archive : GetMountedWorkshopArchives() )
+		mountedIds.insert( archive.id );
 	int index = 1;
-	for ( const std::string &id : FindWorkshopIds( root, NULL ) )
+	for ( const WorkshopContentRoot &root : LocalWorkshopRoots( NormalizeGameDirectory( gameDirectory ) ) )
 	{
-		LocalWorkshopItem item = {};
-		if ( !ReadWorkshopItem( root, id.c_str(), &item ) )
-			continue;
-
-		lua_newtable( L );
-		lua_pushstring( L, id.c_str() ); lua_setfield( L, -2, "wsid" );
-		lua_pushstring( L, id.c_str() ); lua_setfield( L, -2, "title" );
-		lua_pushliteral( L, "" ); lua_setfield( L, -2, "tags" );
-		lua_pushinteger( L, item.size ); lua_setfield( L, -2, "size" );
-		lua_pushinteger( L, item.updated ); lua_setfield( L, -2, "updated" );
-		lua_pushinteger( L, item.updated ); lua_setfield( L, -2, "timeadded" );
-		lua_pushboolean( L, false ); lua_setfield( L, -2, "mounted" );
-		lua_pushboolean( L, true ); lua_setfield( L, -2, "downloaded" );
-		lua_pushboolean( L, true ); lua_setfield( L, -2, "local_workshop" );
-		lua_pushboolean( L, item.installed ); lua_setfield( L, -2, "installed" );
-		if ( item.installed )
+		for ( const std::string &id : FindWorkshopIds( root.absolute, NULL, true ) )
 		{
-			lua_pushstring( L, item.file.c_str() );
-			lua_setfield( L, -2, "file" );
+			LocalWorkshopItem item = {};
+			if ( reportedIds.count( id ) || !ReadWorkshopItem( root, id, &item ) )
+				continue;
+			reportedIds.insert( id );
+
+			lua_newtable( L );
+			lua_pushstring( L, id.c_str() ); lua_setfield( L, -2, "wsid" );
+			lua_pushstring( L, id.c_str() ); lua_setfield( L, -2, "title" );
+			lua_pushliteral( L, "" ); lua_setfield( L, -2, "tags" );
+			lua_pushinteger( L, item.size ); lua_setfield( L, -2, "size" );
+			lua_pushinteger( L, item.updated ); lua_setfield( L, -2, "updated" );
+			lua_pushinteger( L, item.updated ); lua_setfield( L, -2, "timeadded" );
+			lua_pushboolean( L, mountedIds.count( id ) != 0 ); lua_setfield( L, -2, "mounted" );
+			lua_pushboolean( L, true ); lua_setfield( L, -2, "downloaded" );
+			lua_pushboolean( L, true ); lua_setfield( L, -2, "local_workshop" );
+			lua_pushboolean( L, true ); lua_setfield( L, -2, "installed" );
+			lua_pushstring( L, item.file.c_str() ); lua_setfield( L, -2, "file" );
+			lua_rawseti( L, -2, index++ );
 		}
-		lua_rawseti( L, -2, index++ );
 	}
 }
