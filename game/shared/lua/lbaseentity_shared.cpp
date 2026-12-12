@@ -52,6 +52,7 @@ extern ConVar hl2sb_dev_msgs;
 #include "c_baseflex.h"
 #else
 #include "baseflex.h"
+#include "sceneentity.h"
 #endif
 #include "lrecipientfilter.h"
 #include "ai_basenpc.h"				// HL2SB: NPC:AddEntityRelationship (CAI_BaseNPC::AddEntityRelationship)
@@ -719,17 +720,88 @@ static int CBaseEntity_DestroyDataObject (lua_State *L) {
   return 0;
 }
 
+bool HL2SB_IsEntityUserdata(lua_State *L, int index);
+
+// Convert a GMod TraceResult to a native trace. Keep HitTexture on the Lua
+// stack until the attack and its callbacks have completed.
+static void ReadTraceAttackResult( lua_State *L, int index, trace_t &trace )
+{
+  const auto pushField = [L, index]( const char *field ) {
+    lua_pushstring( L, field );
+    lua_rawget( L, index );
+  };
+  const auto readInteger = [L, &pushField]( const char *field ) {
+    pushField( field );
+    const int value = lua_tointeger( L, -1 );
+    lua_pop( L, 1 );
+    return value;
+  };
+  const auto readFloat = [L, &pushField]( const char *field ) {
+    pushField( field );
+    const float value = lua_tonumber( L, -1 );
+    lua_pop( L, 1 );
+    return value;
+  };
+  const auto readVector = [L, &pushField]( const char *field, const Vector &fallback ) {
+    pushField( field );
+    const Vector value = luaL_testudata( L, -1, "Vector" ) ? luaL_checkvector( L, -1 ) : fallback;
+    lua_pop( L, 1 );
+    return value;
+  };
+
+  trace.startpos = readVector( "StartPos", vec3_origin );
+  trace.endpos = readVector( "HitPos", vec3_origin );
+  trace.plane.normal = readVector( "HitNormal", Vector( 0.0f, 0.0f, 1.0f ) );
+  trace.plane.dist = DotProduct( trace.plane.normal, trace.endpos );
+  trace.fraction = readFloat( "Fraction" );
+  trace.fractionleftsolid = readFloat( "FractionLeftSolid" );
+  trace.contents = readInteger( "Contents" );
+  trace.dispFlags = readInteger( "DispFlags" );
+  trace.hitgroup = readInteger( "HitGroup" );
+  trace.hitbox = readInteger( "HitBox" );
+  trace.physicsbone = readInteger( "PhysicsBone" );
+  trace.surface.flags = readInteger( "SurfaceFlags" );
+  trace.surface.surfaceProps = readInteger( "SurfaceProps" );
+
+  // GMod's decoder uses StartsSolid, while TraceLine exports StartSolid.
+  pushField( "StartsSolid" );
+  if ( lua_isnil( L, -1 ) )
+  {
+    lua_pop( L, 1 );
+    pushField( "StartSolid" );
+  }
+  trace.startsolid = !lua_isboolean( L, -1 ) || lua_toboolean( L, -1 );
+  lua_pop( L, 1 );
+  trace.allsolid = trace.startsolid && trace.fractionleftsolid == 0.0f;
+
+  pushField( "Entity" );
+  trace.m_pEnt = HL2SB_IsEntityUserdata( L, -1 ) ? lua_toentity( L, -1 ) : NULL;
+  lua_pop( L, 1 );
+
+  pushField( "HitTexture" );
+  trace.surface.name = lua_type( L, -1 ) == LUA_TSTRING ? lua_tostring( L, -1 ) : "";
+}
+
 static int CBaseEntity_DispatchTraceAttack (lua_State *L) {
   CBaseEntity *pEntity = luaL_checkentity(L, 1);
-  // luaL_checkdamageinfo returns a reference, not a pointer.
   CTakeDamageInfo &info = luaL_checkdamageinfo(L, 2);
-  // HL2SB (2026-10-07): GMod's 2-arg overload is (dmginfo, trace) -- the
-  // trace alone.  This engine's util traces arrive as CGameTrace userdata at
-  // slot 3, but the old binding only recognised a trace at slot 4, so the
-  // 2-arg call fell into the two-vector branch and raised
-  // "bad argument #3 to 'DispatchTraceAttack' (Vector expected, got
-  // CGameTrace)" -- hl1sweps' crowbar Swing connected every hit and the
-  // damage never landed.
+  if ( lua_istable( L, 3 ) )
+  {
+    const bool hasDirection = luaL_testudata( L, 4, "Vector" ) != NULL;
+    trace_t tr{};
+    ReadTraceAttackResult( L, 3, tr );
+    Vector direction = hasDirection ? luaL_checkvector( L, 4 ) : tr.endpos - tr.startpos;
+    if ( !hasDirection )
+      VectorNormalize( direction );
+
+    ClearMultiDamage();
+    pEntity->DispatchTraceAttack( info, direction, &tr );
+    ApplyMultiDamage();
+    lua_pop( L, 1 ); // HitTexture
+    return 0;
+  }
+
+  // Keep the trace userdata overload for native callers.
   if (luaL_testudata(L, 3, "CGameTrace") != NULL) {
     CGameTrace &tr = luaL_checktrace(L, 3);
     /* HL2SB (2026-10-07): GMod's full signature is
@@ -805,6 +877,10 @@ static CBaseEntity *GetLuaEntitySoundSource( CBaseEntity *pEntity, CBaseCombatWe
     return pOwner ? pOwner : pEntity;
 }
 
+#ifndef CLIENT_DLL
+bool HL2SB_PrecacheLuaSoundFile( const char *soundName );
+#endif
+
 static int CBaseEntity_EmitSound (lua_State *L) {
   if (lua_isuserdata(L, 1) && lua_toentity(L, 1)) {
 	CBaseEntity *pSoundEnt = luaL_checkentity(L, 1);
@@ -842,36 +918,11 @@ static int CBaseEntity_EmitSound (lua_State *L) {
 	const int nChannelArg    = luaL_optint(L, 6, -1);
 	const float flSoundTime  = 0.0f;
 
-	// HL2SB GMod compat #1: GMod scripts play sounds by name without ever
-	// precaching them.  SV_StartSound drops any wave that was never registered
-	// during map load ("SV_StartSound: weapons/awp/awp1.wav not precached (0)"),
-	// which is why the stock SWEP's explosion sound was silent even though the
-	// sound script name was valid.  Register the script -- or the raw wave -- the
-	// first time a script plays it.
-	//
-	// HL2SB: check IsSoundPrecached() first.  This binding runs on EVERY
-	// EmitSound, and precaching unconditionally re-registered the wave on every
-	// single shot -- the log carried six "Direct precache of
-	// weapons/automag/deagle-1.wav" lines per burst (CBaseEntity::PrecacheSound
-	// warns whenever it is called outside the precache phase, see
-	// SoundEmitterSystem.cpp:1494).  Register it once, then leave the cache
-	// alone.
 #ifndef CLIENT_DLL
-	// Precache raw .wav paths from addons (weapons/nyan/nya1.wav).  Do NOT
-	// gate on IsSoundPrecached -- it and SV_StartSound disagree for addon
-	// waves.  HL2SB_PrecacheOnce prevents per-shot spam.
 	if ( pszSoundName[0] != '!' && pszSoundName[0] != '?' &&
-	     HL2SB_PrecacheOnce( pszSoundName ) )
+	     !HL2SB_PrecacheLuaSoundFile( pszSoundName ) && HL2SB_PrecacheOnce( pszSoundName ) )
 	{
 		CBaseEntity::PrecacheScriptSound( pszSoundName );
-		// HL2SB (2026-09-29): was CBaseEntity::PrecacheSound, which prints
-		// "Direct precache of %s" (SoundEmitterSystem.cpp:1498) for any wave
-		// registered after the load phase - which is exactly what this lazy
-		// path is, so every addon sound's first use printed it ("Direct
-		// precache of hoff/mpl/seal_c4/satchel_plant.wav").  What that helper
-		// actually does underneath is this call with preload=true (the old
-		// second line here forgot the flag); doing it directly keeps the
-		// registration and drops the warning.
 		enginesound->PrecacheSound( pszSoundName, true );
 	}
 #endif
@@ -1020,8 +1071,6 @@ static int CBaseEntity_EndTouch (lua_State *L) {
   luaL_checkentity(L, 1)->EndTouch(luaL_checkentity(L, 2));
   return 0;
 }
-
-bool HL2SB_IsEntityUserdata(lua_State *L, int index);
 
 static int CBaseEntity_entindex (lua_State *L) {
   if (!lua_isnil(L, 1) && !HL2SB_IsEntityUserdata(L, 1))
@@ -2584,9 +2633,25 @@ static int CBaseEntity_StopSound (lua_State *L) {
 
   CBaseEntity *pSoundSource = GetLuaEntitySoundSource( pEntity, pEntity->MyCombatWeaponPointer() );
   if ( pSoundSource != pEntity )
+  {
     CBaseEntity::StopSound( pSoundSource->entindex(), CHAN_WEAPON, pszSound );
+  }
+  else if ( Q_stristr( pszSound, ".wav" ) || Q_stristr( pszSound, ".mp3" ) ||
+    Q_stristr( pszSound, ".ogg" ) || pszSound[0] == '!' )
+  {
+    // Raw sounds have no script entry to identify the channel they played on.
+#ifdef CLIENT_DLL
+    const int nSource = pEntity->GetSoundSourceIndex();
+#else
+    const int nSource = pEntity->entindex();
+#endif
+    for ( int nChannel = CHAN_REPLACE; nChannel < CHAN_VOICE_BASE; ++nChannel )
+      CBaseEntity::StopSound( nSource, nChannel, pszSound );
+  }
   else
+  {
     pEntity->StopSound( pszSound );
+  }
 
   return 0;
 }
@@ -7757,12 +7822,35 @@ static int CBaseEntity_SetPersistent( lua_State *L ) {
 }
 
 #ifndef CLIENT_DLL
+static int CBaseEntity_PlayScene( lua_State *L )
+{
+  CBaseEntity *entity = luaL_checkentity( L, 1 );
+  CBaseFlex *actor = dynamic_cast<CBaseFlex *>( entity->GetBaseAnimating() );
+  if ( !actor )
+    return 0;
+
+  const char *sceneName = luaL_checkstring( L, 2 );
+  const float delay = lua_type( L, 3 ) == LUA_TNUMBER ? lua_tonumber( L, 3 ) : 0.0f;
+  EHANDLE scene;
+  const float duration = InstancedScriptedScene( actor, sceneName, &scene, delay );
+  lua_pushnumber( L, duration );
+  lua_pushentity( L, scene.Get() );
+  return 2;
+}
+
 extern int HL2SB_EntitySetLightingOriginEntity(lua_State *L);
+extern int HL2SB_EntitySetLayerLooping( lua_State *L );
 #endif
+extern int HL2SB_EntityGetLayerDuration( lua_State *L );
+extern int HL2SB_EntitySetLayerDuration( lua_State *L );
 static const luaL_Reg CBaseEntitymeta[] = {
 #ifndef CLIENT_DLL
+  {"PlayScene", CBaseEntity_PlayScene},
   {"SetLightingOriginEntity", HL2SB_EntitySetLightingOriginEntity},
+  {"SetLayerLooping", HL2SB_EntitySetLayerLooping},
 #endif
+  {"GetLayerDuration", HL2SB_EntityGetLayerDuration},
+  {"SetLayerDuration", HL2SB_EntitySetLayerDuration},
   {"GetDTBool", CBaseEntity_GetDTBool},
   {"SetDTBool", CBaseEntity_SetDTBool},
   {"GetDTFloat", CBaseEntity_GetDTFloat},

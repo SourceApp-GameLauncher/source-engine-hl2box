@@ -57,6 +57,7 @@
 #include "ienginevgui.h"
 #include "materialsystem/imaterialsystemhardwareconfig.h"
 #include "inetchannelinfo.h"
+#include "icvar.h"
 #include "netadr.h"
 #include "filesystem.h"
 #include "utlbuffer.h"
@@ -79,9 +80,11 @@
 #include "tier0/memdbgon.h"
 
 extern CSteamAPIContext *steamapicontext;	// cdll_client_int.h
+extern ConVar hl2sb_dev_msgs;
 int HL2SBWorkshopInfo( lua_State *state );
 void HL2SB_MenuPumpWorkshop( lua_State *state );
 void HL2SB_MenuStopWorkshop( lua_State *state );
+bool HL2SB_HasMainMenuBrowser();
 
 // The reference build always runs inside Steam, so its missing-interface
 // Warnings are unreachable there; here the game can start without Steam and
@@ -358,8 +361,31 @@ static int HL2SB_StockMenuDocumentLoaded( lua_State *state )
 		lua_setfield( state, -3, "OnRemove" );
 		s_MenuOverrideActive = true;
 		gameUI->SetMainMenuOverride( panel->GetVPanel() );
+		DevMsg( "[HL2SB] HTML main menu loaded from %s\n", url );
 	}
 	return 0;
+}
+
+static int HL2SB_StockMenuCall( lua_State *state )
+{
+	const int argumentCount = lua_gettop( state );
+	static const char newsCall[] = "UpdateNewsList(";
+	const char *script = lua_type( state, 2 ) == LUA_TSTRING ? lua_tostring( state, 2 ) : NULL;
+	if ( script && !Q_strncmp( script, newsCall, sizeof( newsCall ) - 1 ) )
+	{
+		// The manifest can finish before Angular creates the main controller.
+		// The controller requests the cached news itself when its scope is ready.
+		lua_pushliteral( state, "if (typeof scope !== 'undefined' && scope && typeof scope.SetHideNewsList === 'function') { " );
+		lua_pushvalue( state, 2 );
+		lua_pushliteral( state, "; }" );
+		lua_concat( state, 3 );
+		lua_replace( state, 2 );
+	}
+
+	lua_pushvalue( state, lua_upvalueindex( 1 ) );
+	lua_insert( state, 1 );
+	lua_call( state, argumentCount, LUA_MULTRET );
+	return lua_gettop( state );
 }
 
 static void HL2SB_BindStockMenuDocumentCallback( lua_State *state )
@@ -373,6 +399,12 @@ static void HL2SB_BindStockMenuDocumentCallback( lua_State *state )
 		{
 			lua_pushcfunction( state, HL2SB_StockMenuDocumentLoaded );
 			lua_setfield( state, -2, "OnFinishLoadingDocument" );
+			lua_getfield( state, -2, "Call" );
+			if ( lua_isfunction( state, -1 ) )
+			{
+				lua_pushcclosure( state, HL2SB_StockMenuCall, 1 );
+				lua_setfield( state, -3, "Call" );
+			}
 			s_StockMenuBootPending = false;
 		}
 	}
@@ -387,29 +419,43 @@ static bool HL2SB_LoadStockMainMenu( lua_State *state )
 	if ( CommandLine()->HasParm( "-mainmenusource" ) )
 		return false;
 
-	static const char *const scripts[] = {
-		LUA_PATH_MODULES "/markup.lua",
-		LUA_ROOT "/menu/workshop_files.lua",
-		LUA_ROOT "/menu/javascript_util.lua",
-		LUA_ROOT "/menu/tooltips.lua",
-		LUA_ROOT "/menu/derma_icon_browser.lua",
-		LUA_ROOT "/menu/menu.lua",
+	// GMod publishes the shared menu helpers with its includes, while existing
+	// HL2SB game directories may supply their own helpers under lua/menu.
+	static const struct { const char *path; const char *alternate; } scripts[] = {
+		{ LUA_PATH_MODULES "/markup.lua", NULL },
+		{ LUA_ROOT "/menu/workshop_files.lua", LUA_ROOT "/includes/util/workshop_files.lua" },
+		{ LUA_ROOT "/menu/javascript_util.lua", LUA_ROOT "/includes/util/javascript_util.lua" },
+		{ LUA_ROOT "/menu/tooltips.lua", LUA_ROOT "/includes/util/tooltips.lua" },
+		{ LUA_ROOT "/menu/derma_icon_browser.lua", NULL },
+		{ LUA_ROOT "/menu/menu.lua", NULL },
 	};
 
 	if ( !filesystem->FileExists( "html/menu.html", "MOD" ) )
 	{
-		Warning( "[HL2SB] HTML main menu unavailable: missing html/menu.html. Using the Source menu.\n" );
+		if ( hl2sb_dev_msgs.GetBool() )
+			Msg( "[HL2SB] HTML main menu unavailable: missing html/menu.html. Using the Source menu.\n" );
 		return false;
 	}
-	for ( const char *script : scripts )
+	const char *scriptsToLoad[ ARRAYSIZE( scripts ) ];
+	for ( int i = 0; i < ARRAYSIZE( scripts ); ++i )
 	{
-		if ( !filesystem->FileExists( script, "MOD" ) )
+		const char *path = scripts[i].path;
+		if ( !filesystem->FileExists( path, "MOD" ) )
 		{
-			Warning( "[HL2SB] HTML main menu unavailable: missing %s. Using the Source menu.\n", script );
-			return false;
+			path = scripts[i].alternate;
+			if ( !path || !filesystem->FileExists( path, "MOD" ) )
+			{
+				if ( hl2sb_dev_msgs.GetBool() )
+					Msg( "[HL2SB] HTML main menu unavailable: missing %s. Using the Source menu.\n", scripts[i].path );
+				return false;
+			}
 		}
+		scriptsToLoad[i] = path;
 	}
-	for ( const char *script : scripts )
+	if ( !HL2SB_HasMainMenuBrowser() )
+		return false;
+
+	for ( const char *script : scriptsToLoad )
 	{
 		if ( luasrc_dofile( state, script ) != 0 )
 			return false;
@@ -633,6 +679,10 @@ static int HL2SB_RunGameUICommand( lua_State *state )
 static std::thread s_ManifestThread;
 static std::mutex s_ManifestMutex;
 static std::atomic<bool> s_ManifestFinished( false );
+static std::atomic<bool> s_ManifestStopping( false );
+#ifdef _WIN32
+static HINTERNET s_ManifestSession = NULL;
+#endif
 static std::string s_ManifestResponse;
 static std::vector<int> s_ManifestCallbacks;
 static bool s_ManifestRunning = false;
@@ -646,33 +696,56 @@ static void HL2SB_FetchManifest()
 		WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0 );
 	if ( session )
 	{
-		WinHttpSetTimeouts( session, 5000, 5000, 5000, 5000 );
-		HINTERNET connection = WinHttpConnect( session, L"api.facepunch.com", INTERNET_DEFAULT_HTTPS_PORT, 0 );
-		if ( connection )
+		bool bAborted = false;
 		{
-			HINTERNET request = WinHttpOpenRequest( connection, L"GET",
-				L"/api/public/manifest?public_key=RWsOQQrO860EaGY3qPsSsBQSev3gNO0KrcF3kv4Rl5frjE9OuUKQgAsRutxMZ4aU",
-				NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE );
-			if ( request )
-			{
-				DWORD status = 0, statusSize = sizeof( status );
-				if ( WinHttpSendRequest( request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0 ) &&
-					 WinHttpReceiveResponse( request, NULL ) &&
-					 WinHttpQueryHeaders( request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-						WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX ) && status == 200 )
-				{
-					char buffer[8192]; DWORD count = 0; bool ok = true;
-					do {
-						if ( !WinHttpReadData( request, buffer, sizeof( buffer ), &count ) || body.size() + count > 2 * 1024 * 1024 ) { ok = false; break; }
-						body.append( buffer, count );
-					} while ( count );
-					if ( !ok ) body.clear();
-				}
-				WinHttpCloseHandle( request );
-			}
-			WinHttpCloseHandle( connection );
+			std::lock_guard<std::mutex> lock( s_ManifestMutex );
+			if ( s_ManifestStopping.load() )
+				bAborted = true;
+			else
+				s_ManifestSession = session;
 		}
-		WinHttpCloseHandle( session );
+		if ( bAborted )
+		{
+			WinHttpCloseHandle( session );
+		}
+		else
+		{
+			WinHttpSetTimeouts( session, 5000, 5000, 5000, 5000 );
+			HINTERNET connection = WinHttpConnect( session, L"api.facepunch.com", INTERNET_DEFAULT_HTTPS_PORT, 0 );
+			if ( connection )
+			{
+				HINTERNET request = WinHttpOpenRequest( connection, L"GET",
+					L"/api/public/manifest?public_key=RWsOQQrO860EaGY3qPsSsBQSev3gNO0KrcF3kv4Rl5frjE9OuUKQgAsRutxMZ4aU",
+					NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE );
+				if ( request )
+				{
+					DWORD status = 0, statusSize = sizeof( status );
+					if ( !s_ManifestStopping.load() &&
+						 WinHttpSendRequest( request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0 ) &&
+						 WinHttpReceiveResponse( request, NULL ) &&
+						 WinHttpQueryHeaders( request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+							WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX ) && status == 200 )
+					{
+						char buffer[8192]; DWORD count = 0; bool ok = true;
+						do {
+							if ( s_ManifestStopping.load() || !WinHttpReadData( request, buffer, sizeof( buffer ), &count ) || body.size() + count > 2 * 1024 * 1024 ) { ok = false; break; }
+							body.append( buffer, count );
+						} while ( count );
+						if ( !ok ) body.clear();
+					}
+					WinHttpCloseHandle( request );
+				}
+				WinHttpCloseHandle( connection );
+			}
+			HINTERNET toClose = NULL;
+			{
+				std::lock_guard<std::mutex> lock( s_ManifestMutex );
+				toClose = s_ManifestSession;
+				s_ManifestSession = NULL;
+			}
+			if ( toClose )
+				WinHttpCloseHandle( toClose );
+		}
 	}
 #endif
 	{ std::lock_guard<std::mutex> lock( s_ManifestMutex ); s_ManifestResponse.swap( body ); }
@@ -921,10 +994,19 @@ static void HL2SB_MenuCallHook( const char *name )
 	lua_settop( LGameUI, top );
 }
 
+void HL2SB_PaintMenuLuaOverlay()
+{
+	HL2SB_MenuCallHook( "DrawOverlay" );
+}
+
+void HL2SB_FlushMenuLuaErrors();
+void HL2SB_FlushLocalAddonDiagnostics( lua_State *menu );
+static void HL2SB_MenuLoadPresentation();
+
 class CHL2SBMenuTick : public vgui::Panel
 {
 public:
-	CHL2SBMenuTick() : vgui::Panel( VGui_GetGameUIPanel(), "HL2SBMenuTick" ), m_bInTick( false )
+	CHL2SBMenuTick() : vgui::Panel( VGui_GetGameUIPanel(), "HL2SBMenuTick" ), m_bInTick( false ), m_bStarted( false )
 	{
 		SetVisible( false );
 		vgui::ivgui()->AddTickSignal( GetVPanel(), 0 );
@@ -934,6 +1016,12 @@ public:
 	{
 		if ( !LGameUI || m_bInTick ) return;
 		m_bInTick = true;
+		if ( !m_bStarted )
+		{
+			// The engine reads archived browser settings after starting the client DLL.
+			m_bStarted = true;
+			HL2SB_MenuLoadPresentation();
+		}
 		HL2SB_PumpManifest( LGameUI );
 		HL2SB_MenuPumpWorkshop( LGameUI );
 		size_t remaining = s_MenuSimpleTimers.size();
@@ -956,20 +1044,47 @@ public:
 				HL2SB_BindStockMenuDocumentCallback( LGameUI );
 		}
 		HL2SB_MenuCallHook( "Think" );
+		HL2SB_FlushMenuLuaErrors();
+		HL2SB_FlushLocalAddonDiagnostics( LGameUI );
 		m_bInTick = false;
 	}
 private:
 	bool m_bInTick;
+	bool m_bStarted;
 };
+
+static void HL2SB_MenuLoadPresentation()
+{
+	s_StockMenuBootPending = HL2SB_LoadStockMainMenu( LGameUI );
+	if ( !s_StockMenuBootPending )
+	{
+		// The Source menu and Android still use the shipped native Problems
+		// controls. These files do not create an HTML panel.
+		lua_getglobal( LGameUI, "OpenProblemsPanel" );
+		const bool hasProblems = lua_isfunction( LGameUI, -1 );
+		lua_pop( LGameUI, 1 );
+		if ( !hasProblems )
+		{
+			luasrc_dofile( LGameUI, LUA_PATH_MODULES "/markup.lua" );
+			luasrc_dofile( LGameUI, LUA_ROOT "/menu/errors.lua" );
+			luasrc_dofile( LGameUI, LUA_ROOT "/menu/problems/problems.lua" );
+		}
+
+		// The icon browser uses VGUI, even when the HTML menu is disabled.
+		const char *iconBrowserScript = LUA_ROOT "/menu/derma_icon_browser.lua";
+		if ( !cvar->FindCommand( "derma_icon_browser" ) && filesystem->FileExists( iconBrowserScript, "MOD" ) )
+			luasrc_dofile( LGameUI, iconBrowserScript );
+
+		if ( luasrc_dofile( LGameUI, LUA_ROOT "/menu/crosshair_setup.lua" ) != 0 )
+			luasrc_LuaWarnMsgF( "HL2SB: menu realm: crosshair setup failed to load\n" );
+	}
+	HL2SB_MenuCallHook( "MenuStart" );
+}
 
 void HL2SB_MenuRuntimeStart()
 {
-	if ( !LGameUI || s_pMenuTick ) return;
-	s_pMenuTick = new CHL2SBMenuTick();
-	s_StockMenuBootPending = HL2SB_LoadStockMainMenu( LGameUI );
-	if ( !s_StockMenuBootPending && luasrc_dofile( LGameUI, LUA_ROOT "/menu/crosshair_setup.lua" ) != 0 )
-		luasrc_LuaWarnMsgF( "HL2SB: menu realm: crosshair setup failed to load\n" );
-	HL2SB_MenuCallHook( "MenuStart" );
+	if ( LGameUI && !s_pMenuTick )
+		s_pMenuTick = new CHL2SBMenuTick();
 }
 
 void HL2SB_MenuShutdownTimers( lua_State *state )
@@ -987,7 +1102,21 @@ void HL2SB_MenuRuntimeStop()
 {
 	HL2SB_CloseCrosshairSetup();
 	HL2SB_MenuStopWorkshop( LGameUI );
+	s_ManifestStopping.store( true );
+#ifdef _WIN32
+	{
+		HINTERNET active = NULL;
+		{
+			std::lock_guard<std::mutex> lock( s_ManifestMutex );
+			active = s_ManifestSession;
+			s_ManifestSession = NULL;
+		}
+		if ( active )
+			WinHttpCloseHandle( active );
+	}
+#endif
 	if ( s_ManifestThread.joinable() ) s_ManifestThread.join();
+	s_ManifestStopping.store( false );
 	if ( LGameUI ) for ( size_t i = 0; i < s_ManifestCallbacks.size(); ++i )
 		luaL_unref( LGameUI, LUA_REGISTRYINDEX, s_ManifestCallbacks[i] );
 	s_ManifestCallbacks.clear();
@@ -1220,14 +1349,11 @@ static const luaL_Reg gameui_menu_funcs[] =
 	lua_pushcfunction( L, HL2SB_MotionSensorUnavailable );
 	lua_setfield( L, -2, "IsAvailable" );
 	lua_setglobal( L, "motionsensor" );
-	lua_pushstring( L, engine->GetProductVersionString() );
-	lua_setglobal( L, "VERSIONSTR" );
+	HL2SB_RegisterVersionGlobals( L );
 	char protocol[32];
 	Q_snprintf( protocol, sizeof(protocol), "%u", engine->GetProtocolVersion() );
 	lua_pushstring( L, protocol );
 	lua_setglobal( L, "NETVERSIONSTR" );
-	lua_pushliteral( L, "unknown" );
-	lua_setglobal( L, "BRANCH" );
 	// Publish as plain globals: the menu scripts are plain Lua files, not modules, and
 	// GMod's own menu helpers are globals too.  luaL_register( L, NULL, ... )
 	// registers into the table ON TOP OF THE STACK -- with nothing pushed, that
@@ -1291,6 +1417,37 @@ CON_COMMAND( crosshair_setup, "Open the crosshair editor (menu realm)" )
 	s_OpeningCrosshairSetup = true;
 	HL2SB_MenuDispatchCommand( "crosshair_setup" );
 	s_OpeningCrosshairSetup = false;
+}
+
+CON_COMMAND( hl2sb_native_addons, "Open the native Addons dialog" )
+{
+	if ( !LGameUI || engine->IsDrawingLoadingImage() )
+		return;
+
+	HL2SB_MenuGuiActivate( LGameUI );
+	if ( cvar->FindCommand( "OpenAddonsDialog" ) )
+	{
+		engine->ClientCmd_Unrestricted( "OpenAddonsDialog\n" );
+		return;
+	}
+
+	extern void HL2SB_ShowNativeAddonsDialog();
+	HL2SB_ShowNativeAddonsDialog();
+}
+
+CON_COMMAND( hl2sb_lua_errors, "Open the native Problems panel" )
+{
+	if ( !LGameUI || engine->IsDrawingLoadingImage() )
+		return;
+	lua_getglobal( LGameUI, "OpenProblemsPanel" );
+	if ( !lua_isfunction( LGameUI, -1 ) )
+	{
+		lua_pop( LGameUI, 1 );
+		return;
+	}
+	HL2SB_MenuGuiActivate( LGameUI );
+	HL2SB_FlushMenuLuaErrors();
+	luasrc_pcall( LGameUI, 0, 0, 0 );
 }
 
 #endif // LUA_SDK

@@ -2028,6 +2028,8 @@ void Host_ReadConfiguration_360( void )
 // Purpose: 
 // Input  : false - 
 //-----------------------------------------------------------------------------
+static ConVar cl_spawnmenu_f1_migrated( "cl_spawnmenu_f1_migrated", "0", FCVAR_ARCHIVE | FCVAR_HIDDEN );
+
 void Host_ReadConfiguration()
 {
 	if ( sv.IsDedicated() )
@@ -2111,6 +2113,18 @@ void Host_ReadConfiguration()
 		// that kb_def.lst includes any bindings that SetupNewBindings() might include in the case
 		// that nNumBinds == 0 above.
 		SetupNewBindings();
+	}
+
+	const char *mod = GetCurrentMod();
+	if ( mod && ( !Q_stricmp( mod, "garrysmod" ) || !Q_stricmp( mod, "hl2sb" ) ) &&
+		( saveconfig || !cl_spawnmenu_f1_migrated.GetBool() ) )
+	{
+		const char *f1 = Key_BindingForKey( KEY_F1 );
+		// Upgrade the stock help binding once. Keep custom bindings and
+		// explicitly cleared keys in an existing configuration.
+		if ( ( f1 && !Q_stricmp( f1, "gm_showhelp" ) ) || ( saveconfig && ( !f1 || !f1[0] ) ) )
+			Key_SetBinding( KEY_F1, "spawnmenu" );
+		cl_spawnmenu_f1_migrated.SetValue( true );
 	}
 
 	Key_SetBinding( KEY_ESCAPE, "cancelselect" );
@@ -4673,10 +4687,10 @@ void Host_Init( bool bDedicated )
 
 		TRACEINIT( TextMessageInit(), TextMessageShutdown() );
 
-		HL2SB_DrawStartupProgress( 22, L"Initializing HUD" );
+		HL2SB_DrawStartupProgress( 22, L"Initializing client..." );
 		TRACEINIT( ClientDLL_Init(), ClientDLL_Shutdown() );
 
-		HL2SB_DrawStartupProgress( 55, L"Initializing renderer" );
+		HL2SB_DrawStartupProgress( 57, L"Initializing renderer..." );
 		TRACEINIT( SCR_Init(), SCR_Shutdown() );
 
 		TRACEINIT( R_Init(), R_Shutdown() ); 
@@ -4704,8 +4718,10 @@ void Host_Init( bool bDedicated )
 
 #ifndef SWDS
 	if ( !bDedicated )
-		HL2SB_DrawStartupProgress( 73, L"Loading configuration and audio" );
+		HL2SB_DrawStartupProgress( 67, L"Loading configuration..." );
 	Host_ReadConfiguration();
+	if ( !bDedicated )
+		HL2SB_DrawStartupProgress( 73, L"Initializing audio..." );
 	TRACEINIT( S_Init(), S_Shutdown() );
 #endif
 

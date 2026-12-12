@@ -23,6 +23,7 @@
 #include "console.h"
 #include "gl_matsysiface.h"
 #include "cdll_engine_int.h"
+#include "engine/ihl2sbstartupprogress.h"
 #include "hl2sb_menu_lifecycle.h"
 #include "demo.h"
 #include "sys_dll.h"
@@ -588,8 +589,9 @@ bool CEngineVGui::SetVGUIDirectories()
 bool HL2SB_UseStartupScreen()
 {
 	const char *mod = COM_GetModDirectory();
+	// HL2SB (2026-12-10): the fork also runs Garry's Mod's own game directory.
 	return IsPC() && !g_bTextMode &&
-		( !Q_strnicmp( mod, "hl2sb", 5 ) || !Q_stricmp( mod, "hl2box" ) ) &&
+		( !Q_strnicmp( mod, "hl2sb", 5 ) || !Q_stricmp( mod, "hl2box" ) || !Q_stricmp( mod, "garrysmod" ) ) &&
 		!CommandLine()->HasParm( "-startuploadingsource" ) &&
 		!CommandLine()->HasParm( "-nostartuploading" ) &&
 		!CommandLine()->HasParm( "-noshaderapi" ) &&
@@ -598,6 +600,43 @@ bool HL2SB_UseStartupScreen()
 
 namespace
 {
+class CHL2SBStartupProgress final : public IHL2SBStartupProgress
+{
+public:
+	void ReportPhase( HL2SBStartupPhase phase ) override
+	{
+		// These callbacks run inside ClientDLL_Init, after VGUI is ready.
+		if ( host_initialized || !staticGameUIFuncs )
+			return;
+
+		switch ( phase )
+		{
+		case HL2SB_STARTUP_CLIENT_SERVICES:
+			HL2SB_DrawStartupProgress( 28, L"Initializing services..." );
+			break;
+		case HL2SB_STARTUP_ADDONS:
+			HL2SB_DrawStartupProgress( 34, L"Mounting add-ons..." );
+			break;
+		case HL2SB_STARTUP_CLIENT_RESOURCES:
+		{
+			const wchar_t *text = g_pVGuiLocalize ? g_pVGuiLocalize->Find( "#LoadingProgress_LoadResources" ) : NULL;
+			HL2SB_DrawStartupProgress( 42, text ? text : L"Loading resources..." );
+			break;
+		}
+		case HL2SB_STARTUP_MENU_LUA:
+			HL2SB_DrawStartupProgress( 50, L"Starting menu Lua..." );
+			break;
+		case HL2SB_STARTUP_HUD:
+			HL2SB_DrawStartupProgress( 53, L"Initializing HUD..." );
+			break;
+		}
+	}
+};
+
+CHL2SBStartupProgress s_StartupProgress;
+EXPOSE_SINGLE_INTERFACE_GLOBALVAR( CHL2SBStartupProgress, IHL2SBStartupProgress,
+	HL2SB_STARTUP_PROGRESS_VERSION, s_StartupProgress );
+
 class CHL2SBStartupPanel : public vgui::Panel
 {
 public:
@@ -632,8 +671,9 @@ public:
 			return;
 		int textWidth, textHeight;
 		surface->GetTextSize( font, m_status, textWidth, textHeight );
+		const int nTextRgb = clamp( static_cast<int>( 225.0f * HL2SB_GetStartupBrightnessScale() + 0.5f ), 0, 255 );
 		surface->DrawSetTextFont( font );
-		surface->DrawSetTextColor( 225, 225, 225, 255 );
+		surface->DrawSetTextColor( nTextRgb, nTextRgb, nTextRgb, 255 );
 		surface->DrawSetTextPos( layout.centerX - textWidth / 2, layout.statusY - textHeight / 2 );
 		surface->DrawPrintText( m_status, wcslen( m_status ) );
 	}

@@ -113,7 +113,7 @@ static bool LuaNextBot_IsCriticalCallback( const char *pszFunc )
 
 static void LuaNextBot_ReportLookupMiss( const char *pszClassname, const char *pszFunc, bool bErrored )
 {
-	if ( !bErrored && !LuaNextBot_IsCriticalCallback( pszFunc ) )
+	if ( !bErrored && ( !hl2sb_dev_msgs.GetBool() || !LuaNextBot_IsCriticalCallback( pszFunc ) ) )
 		return;
 
 	static CUtlDict< int, int > s_Reported;
@@ -834,6 +834,43 @@ static ConCommand hl2sb_nextbot_status(
 // Purpose: take this entity's script table, run its one-time setup, and hand it
 //          the engine objects base_nextbot expects on `self`.
 //-----------------------------------------------------------------------------
+static int PushNextBotInstanceTable( lua_State *L )
+{
+	// The SB module is optional. Stock scripted_ents.Get also provides an
+	// independent instance table with the registered base classes inherited.
+	struct Lookup
+	{
+		const char *module;
+		const char *method;
+		bool takesInstanceTable;
+	};
+	static const Lookup lookups[] =
+	{
+		{ "entity", "get", false },
+		{ "scripted_ents", "Get", true },
+	};
+	for ( const Lookup &lookup : lookups )
+	{
+		lua_getglobal( L, lookup.module );
+		if ( lua_istable( L, -1 ) )
+		{
+			lua_getfield( L, -1, lookup.method );
+			if ( lua_isfunction( L, -1 ) )
+			{
+				lua_pushvalue( L, 1 );
+				if ( lookup.takesInstanceTable )
+					lua_newtable( L );
+				lua_call( L, lookup.takesInstanceTable ? 2 : 1, 1 );
+				if ( lua_istable( L, -1 ) )
+					return 1;
+			}
+		}
+		lua_settop( L, 1 );
+	}
+	lua_pushnil( L );
+	return 1;
+}
+
 bool CLuaNextBot::LoadNextBotScript( void )
 {
 	if ( m_bScriptLoaded )
@@ -863,36 +900,9 @@ bool CLuaNextBot::LoadNextBotScript( void )
 	if ( !pszClassname || !pszClassname[0] )
 		return false;
 
-	// entity.get( classname ) - the same call CBaseScripted::LoadScriptedEntity()
-	// makes (basescripted.cpp:131).  It answers with this entity's own table: for
-	// a scripted entity that is the ENT table, per instance, and it is where a
-	// nextbot's whole state lives (self.Enemy, self.loco, self.Count, ...).
-	lua_getglobal( L, "entity" );
-
-	if ( !lua_istable( L, -1 ) )
-	{
-		lua_pop( L, 1 );
-		return false;
-	}
-
-	lua_getfield( L, -1, "get" );
-
-	if ( !lua_isfunction( L, -1 ) )
-	{
-		lua_pop( L, 2 );
-		return false;
-	}
-
-	lua_remove( L, -2 );				// [get]
-	lua_pushstring( L, pszClassname );	// [get][classname]
-
-	if ( luasrc_pcall( L, 1, 1, 0 ) != 0 )
-	{
-		lua_pop( L, 1 );	// the nil placeholder (2026-10-04)
-		return false;
-	}
-
-	if ( !lua_istable( L, -1 ) )
+	lua_pushcfunction( L, PushNextBotInstanceTable );
+	lua_pushstring( L, pszClassname );
+	if ( luasrc_pcall( L, 1, 1, 0 ) != 0 || !lua_istable( L, -1 ) )
 	{
 		lua_pop( L, 1 );
 		return false;					// no lua/entities script for this name
@@ -1614,6 +1624,17 @@ static int CLuaLocomotion_GetJumpHeight( lua_State *L )
 	return 1;
 }
 
+static int CLuaLocomotion_GetMaxJumpHeight( lua_State *L )
+{
+	CLuaNextBot *pBot = CheckLocoBot( L );
+	ILocomotion *pMover = pBot ? pBot->GetLocomotionInterface() : NULL;
+	if ( !pMover )
+		return luaL_error( L, "Tried to use a NULL CLuaLocomotion!" );
+
+	lua_pushnumber( L, pMover->GetMaxJumpHeight() );
+	return 1;
+}
+
 static int CLuaLocomotion_SetDeathDropHeight( lua_State *L )
 {
 	CLuaNextBot *pBot = CheckLocoBot( L );
@@ -1865,6 +1886,7 @@ static const luaL_Reg s_LuaLocomotionMethods[] =
 	// HL2SB GMod compat: the jump / fatal-drop knobs (see the overrides above).
 	{ "SetJumpHeight",		CLuaLocomotion_SetJumpHeight },
 	{ "GetJumpHeight",		CLuaLocomotion_GetJumpHeight },
+	{ "GetMaxJumpHeight",	CLuaLocomotion_GetMaxJumpHeight },
 	{ "SetDeathDropHeight",	CLuaLocomotion_SetDeathDropHeight },
 	{ "GetDeathDropHeight",	CLuaLocomotion_GetDeathDropHeight },
 	// HL2SB GMod compat: the rest of the CLuaLocomotion surface the wiki lists.

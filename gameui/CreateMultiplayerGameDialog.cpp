@@ -553,6 +553,32 @@ static std::string NativeMapCategory(const char *map)
 }
 
 //-----------------------------------------------------------------------------
+// Launch settings share the light list background under the Garry's Mod scheme.
+class CLaunchSettingsCheckButton : public vgui::CheckButton
+{
+	DECLARE_CLASS_SIMPLE( CLaunchSettingsCheckButton, vgui::CheckButton );
+public:
+	CLaunchSettingsCheckButton( vgui::Panel *parent, const char *pszToken )
+		: BaseClass( parent, "LaunchCheck", pszToken ), m_TextColor( 10, 10, 10, 255 )
+	{
+	}
+
+	void ApplySchemeSettings( vgui::IScheme *pScheme ) override
+	{
+		BaseClass::ApplySchemeSettings( pScheme );
+		m_TextColor = GetSchemeColor( "TextEntry.TextColor", Color( 10, 10, 10, 255 ), pScheme );
+	}
+
+	Color GetButtonFgColor() override
+	{
+		return m_TextColor;
+	}
+
+private:
+	Color m_TextColor;
+};
+
+//-----------------------------------------------------------------------------
 // HL2SB: one numeric limits row -- label on the left, number entry on the
 // right.  Lives inside the scrollable limits list, so it relayouts itself to
 // whatever width the list gives it.
@@ -579,6 +605,13 @@ public:
 	}
 
 	vgui::TextEntry *GetEntry() { return m_pEntry; }
+
+	void ApplySchemeSettings( vgui::IScheme *pScheme ) override
+	{
+		BaseClass::ApplySchemeSettings( pScheme );
+		if ( !Q_stricmp( ModInfo().GetGameName(), "Garry's Mod" ) )
+			m_pLabel->SetFgColor( GetSchemeColor( "TextEntry.TextColor", Color( 10, 10, 10, 255 ), pScheme ) );
+	}
 
 	virtual void PerformLayout()
 	{
@@ -674,7 +707,10 @@ public:
    row.numeric=!Q_stricmp(def->GetString("type"),"Numeric");
    if ( !Q_stricmp(def->GetString("type"),"CheckBox") )
    {
-    row.check=new CheckButton(this,"LaunchCheck",token);
+    if ( !Q_stricmp( ModInfo().GetGameName(), "Garry's Mod" ) )
+     row.check = new CLaunchSettingsCheckButton( this, token );
+    else
+     row.check = new CheckButton( this, "LaunchCheck", token );
     row.check->SetSelected(m_pValues->GetInt(name)!=0);row.panel=row.check;row.panel->SetTall(26);
    }
    else
@@ -1708,9 +1744,15 @@ void CCreateMultiplayerGameDialog::CreateGame()
 	// match the old unconditional "sv_lan 1".
 	bool bLan = ( m_pLanCheck && m_pLanCheck->IsSelected() ) || ( GetMaxPlayers() <= 1 );
 
+	char gameName[MAX_PATH];
+	V_FileBase( engine->GetGameDirectory(), gameName, sizeof( gameName ) );
+	const bool isGarrysMod = !V_stricmp( gameName, "garrysmod" );
+	const char *masterCommand = isGarrysMod && !g_pCVar->FindCommand( "setmaster" ) ? "" : "setmaster enable\n";
+
 	char szMapCommand[1024];
-	Q_snprintf(szMapCommand, sizeof( szMapCommand ), "disconnect\nwait\nwait\nsv_lan %d\nsetmaster enable\ngamemode \"%s\"\nmaxplayers %i\nsv_password \"%s\"\nhostname \"%s\"\nprogress_enable\nmap %s\n",
+	Q_snprintf(szMapCommand, sizeof( szMapCommand ), "disconnect\nwait\nwait\nsv_lan %d\n%sgamemode \"%s\"\nmaxplayers %i\nsv_password \"%s\"\nhostname \"%s\"\nprogress_enable\nmap %s\n",
 		bLan ? 1 : 0,
+		masterCommand,
 		szGamemode,
 		GetMaxPlayers(),
 		szPassword,

@@ -12,6 +12,7 @@
 #ifdef HL2SB
 void HL2SB_InitClientLuaServices( struct lua_State *state );
 #endif
+bool HL2SB_LoadClientDerma( struct lua_State *state );
 #include "vgui_int.h"
 #include "clientmode.h"
 #include "iinput.h"
@@ -37,6 +38,7 @@ void HL2SB_InitClientLuaServices( struct lua_State *state );
 #include "c_rope.h"
 #include "engine/ishadowmgr.h"
 #include "engine/IStaticPropMgr.h"
+#include "engine/ihl2sbstartupprogress.h"
 #include "hud_basechat.h"
 #include "hud_crosshair.h"
 #include "view_shared.h"
@@ -155,8 +157,8 @@ void HL2SB_InitClientLuaServices( struct lua_State *state );
 #endif
 
 #include "touch.h"
-
-extern vgui::IInputInternal *g_InputInternal;
+#include "inputsystem/TouchInputEvents.h"
+#include "vgui/TouchPointer.h"
 
 //=============================================================================
 // HPE_BEGIN
@@ -176,6 +178,8 @@ extern vgui::IInputInternal *g_InputInternal;
 #include "luacachefile.h"
 #include "mountaddons.h"
 #include "hl2sb_gma.h"
+#include "vgui_controls/Panel.h"
+#include "vgui_controls/PHandle.h"
 #endif
 
 #ifdef PORTAL
@@ -390,6 +394,48 @@ static void HL2SB_ContextMenuUp( const CCommand &args )
 static ConCommand hl2sb_smenu_alias_down_cmd( "+smenu", HL2SB_SpawnMenuDown, "Open the spawnmenu (legacy alias of +menu)" );
 static ConCommand hl2sb_smenu_alias_up_cmd( "-smenu", HL2SB_SpawnMenuUp, "Close the spawnmenu (legacy alias of -menu)" );
 
+bool HL2SB_IsSpawnMenuVisible()
+{
+#ifdef LUA_SDK
+	if ( g_bLuaInitialized && L )
+	{
+		lua_getglobal( L, "g_SpawnMenu" );
+		const auto *handle = static_cast<const vgui::PHandle *>( luaL_testudata( L, -1, "Panel" ) );
+		vgui::Panel *panel = handle ? handle->Get() : NULL;
+		const bool visible = panel && !panel->IsMarkedForDeletion() && panel->IsVisible();
+		lua_pop( L, 1 );
+		return visible;
+	}
+#endif
+	return false;
+}
+
+static void HL2SB_CloseSpawnMenu()
+{
+#ifdef LUA_SDK
+	const int top = lua_gettop( L );
+	lua_getglobal( L, "g_SpawnMenu" );
+	if ( luaL_testudata( L, -1, "Panel" ) )
+	{
+		// The stock search field keeps the menu open on a Q release. An
+		// explicit toggle should close it even while that field has focus.
+		lua_getfield( L, -1, "SetHangOpen" );
+		if ( lua_isfunction( L, -1 ) )
+		{
+			lua_pushvalue( L, -2 );
+			lua_pushboolean( L, false );
+			if ( lua_pcall( L, 2, 0, 0 ) )
+			{
+				const char *error = lua_tostring( L, -1 );
+				Warning( "%s\n", error ? error : "Spawnmenu SetHangOpen failed" );
+			}
+		}
+	}
+	lua_settop( L, top );
+#endif
+	HL2SB_CallMenuHook( "OnSpawnMenuClose" );
+}
+
 // HL2SB (2026-10-06): GMod also answers to the bare "spawnmenu" /
 // "spawnmenu_context" console commands (no plus prefix -- one tap opens, one
 // tap closes).  Users type them from the console to test the menu without
@@ -397,8 +443,13 @@ static ConCommand hl2sb_smenu_alias_up_cmd( "-smenu", HL2SB_SpawnMenuUp, "Close 
 // running the same hooks.
 static void HL2SB_SpawnMenuToggle( const CCommand &args )
 {
-	HL2SB_CallMenuHook( "OnSpawnMenuClose" );
-	HL2SB_CallMenuHook( "OnSpawnMenuOpen" );
+	if ( !engine || !engine->IsInGame() )
+		return;
+
+	if ( HL2SB_IsSpawnMenuVisible() )
+		HL2SB_CloseSpawnMenu();
+	else
+		HL2SB_CallMenuHook( "OnSpawnMenuOpen" );
 }
 
 static void HL2SB_ContextMenuToggle( const CCommand &args )
@@ -407,7 +458,7 @@ static void HL2SB_ContextMenuToggle( const CCommand &args )
 	HL2SB_CallMenuHook( "OnContextMenuOpen" );
 }
 
-static ConCommand hl2sb_spawnmenu_cmd( "spawnmenu", HL2SB_SpawnMenuToggle, "Toggle the spawnmenu (console alias of +menu)" );
+static ConCommand hl2sb_spawnmenu_cmd( "spawnmenu", HL2SB_SpawnMenuToggle, "Open or close the spawnmenu" );
 static ConCommand hl2sb_spawnmenu_context_cmd( "spawnmenu_context", HL2SB_ContextMenuToggle, "Toggle the context menu (console alias of +menu_context)" );
 
 //-----------------------------------------------------------------------------
@@ -853,6 +904,22 @@ public:
 private:
 	void UncacheAllMaterials( );
 	void ResetStringTablePointers();
+	void CancelTouchInput();
+
+	enum TouchOwner_t
+	{
+		TOUCH_OWNER_NONE,
+		TOUCH_OWNER_GAME,
+		TOUCH_OWNER_VGUI,
+		TOUCH_OWNER_OVERLAY,
+	};
+	struct TouchContact_t
+	{
+		float x, y;
+		TouchOwner_t owner;
+	};
+	TouchContact_t m_TouchContacts[MAX_TOUCH_CONTACTS] = {};
+	int m_nVguiTouchFinger = -1;
 
 	CUtlVector< IMaterial * > m_CachedMaterials;
 };
@@ -1107,6 +1174,11 @@ int CHLClient::Init( CreateInterfaceFn appSystemFactory, CreateInterfaceFn physi
 	if ( (filesystem = (IFileSystem *)appSystemFactory(FILESYSTEM_INTERFACE_VERSION, NULL)) == NULL )
 		return false;
 
+	IHL2SBStartupProgress *startupProgress = static_cast<IHL2SBStartupProgress *>(
+		appSystemFactory( HL2SB_STARTUP_PROGRESS_VERSION, NULL ) );
+	if ( startupProgress )
+		startupProgress->ReportPhase( HL2SB_STARTUP_CLIENT_SERVICES );
+
 	// HL2SB: sound.PlayFile runtime. Registers the paint-buffer stream mix
 	// callback with the engine and starts the decode worker thread.
 	HL2SB_AudioConnect( appSystemFactory );
@@ -1122,6 +1194,8 @@ int CHLClient::Init( CreateInterfaceFn appSystemFactory, CreateInterfaceFn physi
 		HL2SB_RenderBrushOverrideConnect( appSystemFactory );
 		extern void HL2SB_LuaFrameProfileConnect( CreateInterfaceFn );
 		HL2SB_LuaFrameProfileConnect( appSystemFactory );
+		extern void HL2SB_LocalAddonDiagnosticsConnect( CreateInterfaceFn );
+		HL2SB_LocalAddonDiagnosticsConnect( appSystemFactory );
 	}
 #endif
 	if ( (random = (IUniformRandomStream *)appSystemFactory(VENGINE_CLIENT_RANDOM_INTERFACE_VERSION, NULL)) == NULL )
@@ -1170,6 +1244,8 @@ int CHLClient::Init( CreateInterfaceFn appSystemFactory, CreateInterfaceFn physi
 #endif
 	engine->ClientCmd( "dumpentitytofile" );
 #ifdef LUA_SDK
+	if ( startupProgress && !( CommandLine()->HasParm( "-noaddons" ) && CommandLine()->HasParm( "-noworkshop" ) ) )
+		startupProgress->ReportPhase( HL2SB_STARTUP_ADDONS );
 	MountAddons();
 #endif
 	// it's ok if this is NULL. That just means the sourcevr.dll wasn't found
@@ -1207,6 +1283,8 @@ int CHLClient::Init( CreateInterfaceFn appSystemFactory, CreateInterfaceFn physi
 
 	g_pcv_ThreadMode = g_pCVar->FindVar( "host_thread_mode" );
 
+	if ( startupProgress )
+		startupProgress->ReportPhase( HL2SB_STARTUP_CLIENT_RESOURCES );
 	if (!Initializer::InitializeAllObjects())
 		return false;
 
@@ -1220,6 +1298,8 @@ int CHLClient::Init( CreateInterfaceFn appSystemFactory, CreateInterfaceFn physi
 	vgui::VGui_InitMatSysInterfacesList( "ClientDLL", &appSystemFactory, 1 );
 
 #if defined ( LUA_SDK )
+	if ( startupProgress )
+		startupProgress->ReportPhase( HL2SB_STARTUP_MENU_LUA );
 	extern void HL2SB_RegisterMenuGamemodeSettings();
 	HL2SB_RegisterMenuGamemodeSettings();
 	// Initialize the GameUI state
@@ -1263,6 +1343,8 @@ int CHLClient::Init( CreateInterfaceFn appSystemFactory, CreateInterfaceFn physi
 	IGameSystem::Add( GetPredictionCopyTester() );
 #endif
 
+	if ( startupProgress )
+		startupProgress->ReportPhase( HL2SB_STARTUP_HUD );
 	modemanager->Init( );
 
 	g_pClientMode->InitViewport();
@@ -1400,6 +1482,8 @@ void CHLClient::Shutdown( void )
 #ifdef LUA_SDK
 	extern void HL2SB_LuaFrameProfileConnect( CreateInterfaceFn );
 	HL2SB_LuaFrameProfileConnect( NULL );
+	extern void HL2SB_LocalAddonDiagnosticsConnect( CreateInterfaceFn );
+	HL2SB_LocalAddonDiagnosticsConnect( NULL );
 #endif
 
 	// HL2SB: sound.PlayFile runtime. Runs before the Lua state closes so the
@@ -1657,6 +1741,7 @@ void CHLClient::IN_Accumulate ( void )
 void CHLClient::IN_ClearStates ( void )
 {
 	input->ClearStates();
+	CancelTouchInput();
 }
 
 //-----------------------------------------------------------------------------
@@ -1940,27 +2025,9 @@ void CHLClient::LevelInitPreEntity( char const* pMapName )
 	luasrc_dofile_includes( L, "extensions/client/entity.lua" );
 	luasrc_dofile_includes( L, "extensions/client/globals.lua" );
 
-	// HL2SB: GMod keeps its bootstrap files (init.lua, util.lua, vgui_base.lua)
-	// directly in lua/includes/ and its engine loads lua/includes/init.lua by
-	// NAME -- it does not scan the directory.  Loading only init.lua matters a
-	// great deal here (2026-09-12): a non-recursive scan of lua/includes/
-	// loads init.lua, then util.lua, then vgui_base.lua AGAIN, and that second
-	// pass re-runs all 54 lua/vgui controls.  derma.DefineControl() then sees
-	// Controls[name] ~= nil, takes its "reloading" branch, and every control
-	// dies in ReloadClass() -> FindPanelsByClass() -> vgui.GetAll():
-	//   54 x "[Lua] FAILED lua/vgui/D*.lua: lua/derma/derma.lua:35:
-	//          attempt to call a nil value (field 'GetAll')"
-	// with no controls registered at all.  init.lua pulls in util.lua and
-	// vgui_base.lua itself, so one named file is one pass.
-	//
-	// It runs AFTER extensions/modules on purpose: GMod's Material() is a C
-	// global there, while HL2SB still provides it as a Lua shim in
-	// extensions/gmod_surface.lua, and lua/includes/util.lua captures Material
-	// at load time -- running first would make it capture nil and install a
-	// wrapper that throws on every call.
-	// TODO(port): make Material a real engine binding, then move this call back
-	// to the top of the pass (see the plan's "engine-side" rule).
+	// Stock GMod leaves Derma and notification to the native bootstrap.
 	luasrc_dofile_includes( L, "init.lua" );
+	const bool bLoadClientControls = HL2SB_LoadClientDerma( L );
 
 	luasrc_dofolder( L, LUA_PATH_GAME_SHARED );
 	luasrc_dofolder( L, LUA_PATH_GAME_CLIENT );
@@ -1971,7 +2038,8 @@ void CHLClient::LevelInitPreEntity( char const* pMapName )
 	// DrawColorModify / DrawMotionBlur / DrawToyTown entry points and the
 	// pp_* convar effects behind them; addons call the globals from HUDPaint
 	// and their own RenderScreenspaceEffects hooks.
-	luasrc_dofolder( L, LUA_ROOT "/postprocess" );
+	if ( !bLoadClientControls )
+		luasrc_dofolder( L, LUA_ROOT "/postprocess" );
 
 	// GMod registers base before the shared and client autorun passes. The
 	// selected gamemode becomes active later, once autorun has completed.
@@ -1981,6 +2049,12 @@ void CHLClient::LevelInitPreEntity( char const* pMapName )
 	HL2SB_InitClientLuaServices( L );
 #endif
 	luasrc_dofolder_sorted( L, LUA_PATH_AUTORUN_CLIENT, true );
+
+	if ( bLoadClientControls )
+	{
+		luasrc_dofolder_sorted( L, LUA_ROOT "/postprocess", false );
+		luasrc_dofolder_sorted( L, LUA_ROOT "/vgui", false );
+	}
 
 	// HL2SB: lua/drive/*.lua -- GMod's drive types (drive_base / drive_sandbox /
 	// drive_noclip).  They register through drive.Register on BOTH realms; the
@@ -1996,6 +2070,8 @@ void CHLClient::LevelInitPreEntity( char const* pMapName )
 	// map load happens around the entities pass -- so the registration has to
 	// land here, before weapons/entities, and not in a later stage.
 	luasrc_dofolder( L, LUA_ROOT "/matproxy" );
+	if ( bLoadClientControls )
+		luasrc_dofile( L, LUA_ROOT "/skins/default.lua" );
 
 	// HL2SB: GMod's three gamemode-lifecycle hooks.  Nothing in this fork ever
 	// fired them, and they are not decoration -- the sandbox spawnmenu is
@@ -2161,6 +2237,7 @@ void CHLClient::LevelShutdown( void )
 		return;
 
 	g_bLevelInitialized = false;
+	CancelTouchInput();
 
 #if defined( LUA_SDK )
 	extern void HL2SB_ResetLuaDOFMode();
@@ -3095,6 +3172,12 @@ void CHLClient::ReloadFilesInList( IFileList *pFilesToReload )
 
 bool CHLClient::HandleUiToggle()
 {
+	if ( enginevgui && !enginevgui->IsGameUIVisible() && HL2SB_IsSpawnMenuVisible() )
+	{
+		HL2SB_CloseSpawnMenu();
+		return true;
+	}
+
 #if defined( REPLAY_ENABLED )
 	if ( !g_pEngineReplay || !g_pEngineReplay->IsSupportedModAndPlatform() )
 		return false;
@@ -3224,20 +3307,94 @@ CSteamID GetSteamIDForPlayerIndex( int iPlayerIndex )
 #endif
 
  
+void CHLClient::CancelTouchInput()
+{
+	gTouch.CancelInput( false );
+	if ( m_nVguiTouchFinger != -1 )
+		vgui::QueueTouchPointer( vgui::ivgui(), IE_FingerCancel );
+	m_nVguiTouchFinger = -1;
+	memset( m_TouchContacts, 0, sizeof( m_TouchContacts ) );
+}
+
 void CHLClient::IN_TouchEvent( int type, int fingerId, int x, int y )
 {
-	if( enginevgui->IsGameUIVisible() )
+	if ( type == IE_FingerCancel )
+	{
+		CancelTouchInput();
+		return;
+	}
+	if ( fingerId < 0 || fingerId >= MAX_TOUCH_CONTACTS || !vgui::surface() || !enginevgui )
 		return;
 
-	touch_event_t ev;
-
+	touch_event_t ev = {};
 	ev.type = type;
 	ev.fingerid = fingerId;
 	memcpy( &ev.x, &x, sizeof(ev.x) );
 	memcpy( &ev.y, &y, sizeof(ev.y) );
 
-	if( type == IE_FingerMotion )
-		inputsystem->GetTouchAccumulators( fingerId, ev.dx, ev.dy );
+	const bool gameUI = enginevgui->IsGameUIVisible();
+	const bool editing = !gameUI && gTouch.IsEditing();
+	// A popup can come up between input and the next paint, while VGUI
+	// still has the cursor locked for gameplay.
+	if ( type == IE_FingerDown && !editing && !vgui::surface()->IsCursorVisible() )
+		vgui::surface()->CalculateMouseVisible();
+	const bool onVgui = gameUI || ( !editing && vgui::surface()->IsCursorVisible() );
+	TouchContact_t &contact = m_TouchContacts[fingerId];
+	if ( type == IE_FingerDown )
+	{
+		contact.owner = TOUCH_OWNER_NONE;
+		if ( onVgui )
+		{
+			if ( !gameUI && gTouch.HandleOverlayTouch( ev ) )
+			{
+				contact.owner = TOUCH_OWNER_OVERLAY;
+			}
+			else if ( m_nVguiTouchFinger == -1 )
+			{
+				contact.owner = TOUCH_OWNER_VGUI;
+				m_nVguiTouchFinger = fingerId;
+			}
+		}
+		else if ( touch_enable.GetBool() )
+		{
+			contact.owner = TOUCH_OWNER_GAME;
+		}
+	}
+	else if ( type == IE_FingerMotion )
+	{
+		ev.dx = ev.x - contact.x;
+		ev.dy = ev.y - contact.y;
+	}
+	contact.x = ev.x;
+	contact.y = ev.y;
 
-	gTouch.ProcessEvent( &ev );
+	switch ( contact.owner )
+	{
+	case TOUCH_OWNER_GAME:
+		if ( !onVgui || type == IE_FingerUp )
+			gTouch.ProcessEvent( &ev );
+		break;
+	case TOUCH_OWNER_OVERLAY:
+		if ( type != IE_FingerDown )
+			gTouch.HandleOverlayTouch( ev );
+		break;
+	case TOUCH_OWNER_VGUI:
+	{
+		if ( onVgui )
+			vgui::QueueTouchPointer( vgui::ivgui(), type, ev.x, ev.y );
+		else
+			vgui::QueueTouchPointer( vgui::ivgui(), IE_FingerCancel );
+		if ( type == IE_FingerUp || !onVgui )
+		{
+			m_nVguiTouchFinger = -1;
+			contact.owner = TOUCH_OWNER_NONE;
+		}
+		break;
+	}
+	default:
+		break;
+	}
+
+	if ( type == IE_FingerUp )
+		contact.owner = TOUCH_OWNER_NONE;
 }

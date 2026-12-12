@@ -29,6 +29,7 @@
 #include "interface.h"
 #include "materialsystem/imaterialsystem.h"
 #include "soundinfo.h"
+#include "soundenvelope.h"
 #include "mathlib/vmatrix.h"
 #include "isaverestore.h"
 #include "interval.h"
@@ -1310,8 +1311,8 @@ bool C_BaseEntity::InitializeAsClientEntityByIndex( int iIndex, RenderGroup_t re
 	SetModelByIndex( iIndex );
 
 	// Add the client entity to the master entity list.
-	cl_entitylist->AddNonNetworkableEntity( GetIClientUnknown() );
-	Assert( GetClientHandle() != ClientEntityList().InvalidHandle() );
+	if ( !cl_entitylist->AddNonNetworkableEntity( GetIClientUnknown() ).IsValid() )
+		return false;
 
 	// Add the client entity to the renderable "leaf system." (Renderable)
 	AddToLeafSystem( renderGroup );
@@ -5534,6 +5535,7 @@ bool HL2SB_RenderMatrix_Build( C_BaseEntity *pEntity, const matrix3x4_t *pSource
 void C_BaseEntity::UpdateOnRemove( void )
 {
 #ifdef LUA_SDK
+	HL2SB_StopEntitySoundPatches( this );
 	HL2SB_ClearSpawnEffect(this);
 #endif
 	VPhysicsDestroyObject(); 

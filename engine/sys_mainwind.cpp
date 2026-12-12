@@ -42,6 +42,7 @@
 #include "tier0/icommandline.h"
 #include "ivideomode.h"
 #include "gl_matsysiface.h"
+#include "materialsystem/materialsystem_config.h"
 #include "cdll_engine_int.h"
 #include "vgui_baseui_interface.h"
 #include "iengine.h"
@@ -54,6 +55,7 @@
 #include "sys_dll.h"
 #include "inputsystem/iinputsystem.h"
 #include "inputsystem/ButtonCode.h"
+#include "inputsystem/TouchInputEvents.h"
 #ifdef WIN32
 #undef WIN32_LEAN_AND_MEAN
   #include "unicode/unicode.h"
@@ -364,6 +366,11 @@ void CGame::HandleMsg_Close( const InputEvent_t &event )
 
 void CGame::DispatchInputEvent( const InputEvent_t &event )
 {
+	// The material surface queues IE_KeyCodeTyped independently. The stock
+	// spawnmenu search field handles typed F1 itself, duplicating the binding.
+	if ( event.m_nType == IE_FirstVguiEvent + 4 && Key_UsesSpawnMenuToggle( static_cast<ButtonCode_t>( event.m_nData ) ) )
+		return;
+
 	switch( event.m_nType )
 	{
 	// Handle button events specially, 
@@ -371,13 +378,23 @@ void CGame::DispatchInputEvent( const InputEvent_t &event )
 	case IE_ButtonPressed:
 	case IE_ButtonDoubleClicked:
 	case IE_ButtonReleased:
+	case IE_TouchButtonPressed:
+	case IE_TouchButtonReleased:
 		Key_Event( event );
 		break;
 	case IE_FingerDown:
 	case IE_FingerUp:
 	case IE_FingerMotion:
+	case IE_FingerCancel:
 		if( g_ClientDLL )
+		{
 			g_ClientDLL->IN_TouchEvent( event.m_nType, event.m_nData, event.m_nData2, event.m_nData3 );
+			break;
+		}
+		// Before the client is available, let the menu surface handle touch.
+		if ( g_pMatSystemSurface )
+			g_pMatSystemSurface->HandleInputEvent( event );
+		break;
 	default:
 		// Let vgui have the first whack at events
 		if ( g_pMatSystemSurface && g_pMatSystemSurface->HandleInputEvent( event ) )
@@ -1011,7 +1028,7 @@ bool CGame::CreateGameWindow( void )
 	// Give it a frame if we want a border
 	if ( videomode->IsWindowedMode() )
 	{
-		if( !CommandLine()->FindParm( "-noborder" ) )
+		if ( !g_pMaterialSystemConfig->NoWindowBorder() )
 		{
 			style |= WS_OVERLAPPEDWINDOW;
 			style &= ~WS_THICKFRAME;
