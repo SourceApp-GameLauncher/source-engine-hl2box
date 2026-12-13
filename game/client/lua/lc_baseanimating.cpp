@@ -10,6 +10,7 @@
 #include "basecombatweapon_shared.h"
 #include "activitylist.h"
 #include "luamanager.h"
+#include "hl2sb_lua_errors.h"
 #include "luasrclib.h"
 #include "lc_baseanimating.h"
 #include "lua/hl2sb_bonemanipulator.h"
@@ -244,10 +245,12 @@ static int CBaseAnimating_SetRenderClipPlane (lua_State *L) {
 //-----------------------------------------------------------------------------
 bool HL2SB_RunRenderOverride( C_BaseAnimating *pEntity, int nFlags )
 {
+	extern bool LuaNPCDispatchesRenderOverride( C_BaseAnimating *pEntity );
 	static bool s_bInRenderOverride = false;
 	// These classes already dispatch RenderOverride in their own DrawModel.
 	if ( s_bInRenderOverride || L == NULL || !lua_isrefvalid( L, pEntity->m_nTableReference ) ||
-		 pEntity->IsNextBot() || dynamic_cast<C_BaseScripted *>( pEntity ) != NULL || !lua_checkstack( L, 8 ) )
+		 pEntity->IsNextBot() || dynamic_cast<C_BaseScripted *>( pEntity ) != NULL ||
+		 ( pEntity->IsNPC() && LuaNPCDispatchesRenderOverride( pEntity ) ) || !lua_checkstack( L, 8 ) )
 		return false;
 
 	const int nTop = lua_gettop( L );
@@ -399,11 +402,6 @@ static int CBaseAnimating_DispatchMuzzleEffect (lua_State *L) {
   return 1;
 }
 
-static int CBaseAnimating_DoMuzzleFlash (lua_State *L) {
-  luaL_checkanimating(L, 1)->DoMuzzleFlash();
-  return 0;
-}
-
 static int CBaseAnimating_DrawClientHitboxes (lua_State *L) {
   luaL_checkanimating(L, 1)->DrawClientHitboxes(luaL_optnumber(L, 2, 0.0f), luaL_optboolean(L, 3, false));
   return 0;
@@ -428,10 +426,7 @@ static int CBaseAnimating_GetBoneMatrix (lua_State *L) {
   studiohdr_t *pHdr = HL2SB_GetStudioHdrSafe( pEntity );
   const int nBoneTotal = pHdr ? pHdr->numbones : 0;
   if ( nBone < 0 || nBone >= nBoneTotal || !pEntity->IsBoneMatrixAvailable( nBone, false ) )
-  {
-    lua_pushnil( L );
-    return 1;
-  }
+    return 0;
   VMatrix vm;
   vm.CopyFrom3x4( pEntity->GetBone( nBone ) );
   lua_pushvmatrix(L, vm);
@@ -472,7 +467,16 @@ static int CBaseAnimating_SetBoneMatrix (lua_State *L) {
   if ( nBone < 0 || nBone >= nBoneTotal )
     return 0;
   if ( !pEntity->IsBoneMatrixAvailable( nBone, true ) )
-    return luaL_error( L, "Bone has not been set up" );
+  {
+    // Report the unwritable bone without aborting the rest of the draw hook.
+    const char *pszMessage = "SetBoneMatrix: Bone is unwriteable";
+    luaL_traceback( L, L, pszMessage, 1 );
+    const char *pszReport = lua_tostring( L, -1 );
+    luasrc_LuaErrorMsg( pszReport );
+    HL2SB_DispatchLuaErrorHooks( L, pszMessage, pszReport );
+    lua_pop( L, 1 );
+    return 0;
+  }
 
   // HL2SB (2026-09-25): the incoming matrix is WORLD space and the accessor
   // stores WORLD space - write it through unchanged (see GetBoneMatrix).
@@ -2097,7 +2101,6 @@ static const luaL_Reg CBaseAnimatingmeta[] = {
   {"CreateUnragdollInfo", CBaseAnimating_CreateUnragdollInfo},
   {"DisableMuzzleFlash", CBaseAnimating_DisableMuzzleFlash},
   {"DispatchMuzzleEffect", CBaseAnimating_DispatchMuzzleEffect},
-  {"DoMuzzleFlash", CBaseAnimating_DoMuzzleFlash},
   {"DrawClientHitboxes", CBaseAnimating_DrawClientHitboxes},
   {"DrawModel", HL2SB_LuaDrawEntityModel},
   // HL2SB GMod compat: bone accessors (minecraft SWEP world model).

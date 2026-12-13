@@ -28,6 +28,7 @@
 #ifndef CLIENT_DLL
 // HL2SB: gamevcollisionevent_t, for ENT:PhysicsCollide.
 #include "physics.h"
+#include "luanpc.h"
 #include "luanextbot.h"	// HL2SB: IsLuaNextBot -- nextbots bind via LoadNextBotScript, not here
 #endif
 
@@ -57,8 +58,94 @@ static C_BaseEntity *CCBaseScriptedFactory( void )
 #endif
 
 #ifndef CLIENT_DLL
+BEGIN_DATADESC( CBaseScripted )
+	DEFINE_EMBEDDED( m_BoneFollowerManager ),
+END_DATADESC()
+
 static CUtlDict< CEntityFactory<CBaseScripted>*, unsigned short > m_EntityFactoryDatabase;
 #endif
+
+bool LuaNPCPrepareTable( CBaseEntity *pEntity, const char *pszClassName )
+{
+	if ( !L || !pEntity || !pszClassName || !*pszClassName || !lua_checkstack( L, 32 ) )
+		return false;
+
+	const int top = lua_gettop( L );
+	lua_getglobal( L, "scripted_ents" );
+	if ( !luasrc_PushScriptField( L, -1, "Get" ) )
+	{
+		lua_settop( L, top );
+		return false;
+	}
+	lua_pushstring( L, pszClassName );
+	if ( luasrc_pcall( L, 1, 1, 0 ) != 0 || !lua_istable( L, -1 ) )
+	{
+		lua_settop( L, top );
+		return false;
+	}
+
+	// OnEntityCreated may already have stored instance fields. Keep that
+	// table alive for any references held by listeners, filling only gaps.
+	const int defaults = lua_gettop( L );
+	if ( pEntity->m_nTableReference >= 0 )
+		lua_getref( L, pEntity->m_nTableReference );
+	else
+		lua_pushnil( L );
+	if ( lua_istable( L, -1 ) )
+	{
+		const int instance = lua_gettop( L );
+		lua_pushnil( L );
+		while ( lua_next( L, defaults ) )
+		{
+			lua_pushvalue( L, -2 );
+			lua_rawget( L, instance );
+			const bool missing = lua_isnil( L, -1 );
+			lua_pop( L, 1 );
+			if ( missing )
+			{
+				lua_pushvalue( L, -2 );
+				lua_pushvalue( L, -2 );
+				lua_rawset( L, instance );
+			}
+			lua_pop( L, 1 );
+		}
+	}
+	else
+	{
+		lua_pop( L, 1 );
+		lua_pushvalue( L, defaults );
+		pEntity->m_nTableReference = luaL_ref( L, LUA_REGISTRYINDEX );
+	}
+	lua_pushliteral( L, "ClassName" );
+	lua_pushstring( L, pszClassName );
+	lua_rawset( L, -3 );
+	lua_settop( L, top );
+	return true;
+}
+
+bool LuaNPCBindTable( CBaseEntity *pEntity, const char *pszClassName )
+{
+	if ( !pEntity || !L || !lua_checkstack( L, 32 ) )
+		return false;
+	if ( pszClassName && !LuaNPCPrepareTable( pEntity, pszClassName ) )
+		return false;
+	if ( pEntity->m_nTableReference < 0 )
+		return false;
+	const int top = lua_gettop( L );
+	lua_getref( L, pEntity->m_nTableReference );
+	if ( !lua_istable( L, -1 ) )
+	{
+		lua_settop( L, top );
+		return false;
+	}
+	lua_pushliteral( L, "Entity" );
+	lua_pushentity( L, pEntity );
+	lua_rawset( L, -3 );
+	lua_settop( L, top );
+	extern void HL2SB_InstallScriptDataTables( lua_State *, CBaseEntity * );
+	HL2SB_InstallScriptDataTables( L, pEntity );
+	return true;
+}
 
 void RegisterScriptedEntity( const char *className )
 {
@@ -75,6 +162,8 @@ void RegisterScriptedEntity( const char *className )
 	{
 		return;
 	}
+	if ( RegisterLuaNPC( className ) )
+		return;
 
 	unsigned short lookup = m_EntityFactoryDatabase.Find( className );
 	if ( lookup != m_EntityFactoryDatabase.InvalidIndex() )
@@ -101,6 +190,7 @@ void ResetEntityFactoryDatabase( void )
 		delete m_EntityFactoryDatabase[ i ];
 	}
 	m_EntityFactoryDatabase.RemoveAll();
+	ResetLuaNPCFactories();
 #endif
 }
 
@@ -274,7 +364,6 @@ void CBaseScripted::LoadScriptedEntity( void )
         lua_remove( L, -2 );
         lua_pushstring( L, pszScriptClass );
         lua_newtable( L );
-        const int instanceTable = lua_gettop( L );
         if ( luasrc_pcall( L, 2, 1, 0 ) == 0 && lua_istable( L, -1 ) )
         {
           // Keep runtime scripted_ents overrides while filling any missing
@@ -286,7 +375,8 @@ void CBaseScripted::LoadScriptedEntity( void )
         }
         else
         {
-          lua_settop( L, instanceTable - 1 );
+          // The call consumed the function and both arguments. Keep only the legacy slot.
+          lua_settop( L, leaf );
         }
       }
       else
@@ -468,7 +558,7 @@ void CBaseScripted::InitScriptedEntity( bool bCallInitialize, bool bRestoring )
 	// Apply type defaults once, before script setup. A later Spawn must retain
 	// explicit state configured between ents.Create and Spawn, including hands
 	// attached to a viewmodel by the original Player:SetupHands.
-	if ( !bRestoring && lua_istable( L, -1 ) && !bSeeded )
+	if ( !bRestoring && lua_istable( L, -1 ) && ( !bSeeded || bCallInitialize ) )
 	{
 		luasrc_PushScriptField( L, -1, "Type" );
 		const bool hasType = lua_type( L, -1 ) == LUA_TSTRING;
@@ -480,10 +570,22 @@ void CBaseScripted::InitScriptedEntity( bool bCallInitialize, bool bRestoring )
 			isAnimating = lua_type( L, -1 ) == LUA_TSTRING && !Q_stricmp( lua_tostring( L, -1 ), "base_anim" );
 			lua_pop( L, 1 );
 		}
-		if ( isAnimating )
+		if ( isAnimating && !bSeeded )
 		{
 			if ( GetSolid() == SOLID_NONE ) SetSolid( SOLID_VPHYSICS );
 			if ( GetMoveType() == MOVETYPE_NONE ) SetMoveType( MOVETYPE_VPHYSICS );
+		}
+
+		// CSENT_anim prepares its model at Spawn, before the Lua Initialize
+		// callback. Keep models assigned by the caller, including dynamic ones.
+		if ( isAnimating && bCallInitialize && ( GetModelIndex() == 0 || GetModelIndex() == -1 ) )
+		{
+			const char *pszModel = STRING( GetModelName() );
+			if ( !pszModel || !*pszModel )
+				pszModel = "models/error.mdl";
+			if ( modelinfo->GetModelIndex( pszModel ) == -1 )
+				PrecacheModel( pszModel );
+			SetModel( pszModel );
 		}
 	}
 #endif
@@ -1593,6 +1695,9 @@ void CBaseScripted::UpdateOnRemove( void )
 	END_LUA_CALL_ENTITY_METHOD( 1, 0 );
 #endif
 
+#ifndef CLIENT_DLL
+	m_BoneFollowerManager.DestroyBoneFollowers();
+#endif
 	BaseClass::UpdateOnRemove();
 }
 

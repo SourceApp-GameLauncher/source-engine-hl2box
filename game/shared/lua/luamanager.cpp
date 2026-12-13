@@ -3146,6 +3146,26 @@ static void HL2SB_FinishGameplayLuaModules( lua_State *state )
 #endif
 }
 
+// An addon can publish modules that depend on globals created by autorun.
+// Only the folder scan defers these to require(); explicit loads stay unchanged.
+static int HL2SB_LoadFolderModule( lua_State *state, const char *filename, const char *name, LuaScriptFile *opened = NULL )
+{
+    LuaScriptFile local;
+    LuaScriptFile &source = opened ? *opened : local;
+    if ( !source.handle && !source.Open( filename ) )
+        return HL2SB_LUA_FILE_SKIPPED;
+
+    char path[MAX_PATH];
+    Q_strncpy( path, source.path, sizeof( path ) );
+    Q_FixSlashes( path, '/' );
+    if ( Q_stristr( filename, "/includes/modules/" ) &&
+         ( Q_stristr( path, ".gma/" ) || Q_stristr( path, "/addons/" ) ||
+           Q_stristr( path, "/workshop/content/" ) || Q_stristr( path, "/content/workshop/" ) ) )
+        return HL2SB_LUA_FILE_SKIPPED;
+
+    return HL2SB_LoadBootstrapModule( state, filename, name, &source );
+}
+
 // Original modules execute once per Lua state and follow their owning realm.
 static bool HL2SB_ShouldLoadModule( lua_State *state, const char *name )
 {
@@ -3274,6 +3294,10 @@ LUA_API void luasrc_dofolder (lua_State *L, const char *path)
 		"duplicator.lua", "numpad.lua", "construct.lua", "constraint.lua",
 		"cleanup.lua", "usermessage.lua", "properties.lua",
 		"presets.lua",
+#ifndef CLIENT_DLL
+		// ai_schedule captures ai_task as a local when its chunk runs.
+		"ai_task.lua", "ai_schedule.lua",
+#endif
 		NULL
 	};
 
@@ -3282,6 +3306,11 @@ LUA_API void luasrc_dofolder (lua_State *L, const char *path)
 
 	for ( int k = 0; s_pHL2SBFirst[ k ] != NULL; ++k )
 	{
+#ifndef CLIENT_DLL
+		if ( !moduleFolder && ( !Q_stricmp( s_pHL2SBFirst[k], "ai_task.lua" ) ||
+			!Q_stricmp( s_pHL2SBFirst[k], "ai_schedule.lua" ) ) )
+			continue;
+#endif
 		char relative[ 512 ];
 		Q_snprintf( relative, sizeof( relative ), "%s/%s", path, s_pHL2SBFirst[ k ] );
 
@@ -3293,7 +3322,7 @@ LUA_API void luasrc_dofolder (lua_State *L, const char *path)
 		if ( hl2sb_dev_msgs.GetBool() )
 		luasrc_LuaInfoMsgF( "[Lua]   %s  (prerequisite)\n", relative );
 		const bool bootstrapModule = moduleFolder || ( extensionFolder && !Q_stricmp( s_pHL2SBFirst[k], "net.lua" ) );
-		const int result = bootstrapModule ? HL2SB_LoadBootstrapModule( L, relative, s_pHL2SBFirst[k], &source )
+		const int result = bootstrapModule ? HL2SB_LoadFolderModule( L, relative, s_pHL2SBFirst[k], &source )
 		                                   : HL2SB_LoadLuaFile( L, relative, LUA_FILE_EXECUTE, &source );
 		if ( result > 0 )
 			++nFailed;
@@ -3344,7 +3373,7 @@ LUA_API void luasrc_dofolder (lua_State *L, const char *path)
 				// HL2SB: load diagnostics - "which Lua files actually ran".
 				if ( hl2sb_dev_msgs.GetBool() )
 				luasrc_LuaInfoMsgF( "[Lua]   %s\n", relative );
-				const int result = moduleFolder ? HL2SB_LoadBootstrapModule( L, relative, fn ) : luasrc_dofile( L, relative );
+				const int result = moduleFolder ? HL2SB_LoadFolderModule( L, relative, fn ) : luasrc_dofile( L, relative );
 				if ( result > 0 )
 					++nFailed;
 				if ( extensionFolder && result == 0 && lua_gettop( L ) == nTop )

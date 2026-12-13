@@ -44,6 +44,7 @@ extern ConVar hl2sb_dev_msgs;
 #include "lbaseanimating.h"
 #include "physconstraint.h"
 #include "physconstraint_lua.h"
+#include "luanpc.h"
 #include "world.h"
 #include "hl2sb_motioncontroller.h"
 #include "rope.h"
@@ -435,8 +436,47 @@ bool HL2SB_LuaEntityEmitSound( HL2SB_SoundHookData &sound ) {
   return proceed;
 }
 
+#ifndef CLIENT_DLL
+// Lua removals leave the handle and instance table usable until the server
+// frame drains the list. Never keep raw pointers across callbacks.
+static CUtlVector<EHANDLE> s_LuaEntityRemovals;
+
+void HL2SB_ClearLuaEntityRemovals()
+{
+  s_LuaEntityRemovals.Purge();
+}
+
+void HL2SB_ProcessLuaEntityRemovals()
+{
+  // OnRemove can append more entities. Read the count again after each call.
+  for ( int i = 0; i < s_LuaEntityRemovals.Count(); ++i )
+  {
+    CBaseEntity *pEntity = s_LuaEntityRemovals[i].Get();
+    if ( pEntity && !pEntity->IsMarkedForDeletion() )
+      UTIL_Remove( pEntity );
+  }
+  s_LuaEntityRemovals.RemoveAll();
+}
+#endif
+
+static bool LuaEntityPendingRemoval( CBaseEntity *pEntity )
+{
+  if ( pEntity->IsMarkedForDeletion() )
+    return true;
+#ifndef CLIENT_DLL
+  for ( int i = 0; i < s_LuaEntityRemovals.Count(); ++i )
+  {
+    if ( s_LuaEntityRemovals[i].Get() == pEntity )
+      return true;
+  }
+#endif
+  return false;
+}
+
 static int CBaseEntity_Activate (lua_State *L) {
-  luaL_checkentity(L, 1)->Activate();
+  CBaseEntity *pEntity = luaL_checkentity(L, 1);
+  if ( !LuaEntityPendingRemoval( pEntity ) )
+    pEntity->Activate();
   return 0;
 }
 
@@ -1837,54 +1877,6 @@ static int CBaseEntity_GetClass (lua_State *L) {
 }
 
 //-----------------------------------------------------------------------------
-// HL2SB GMod compat: Entity:SetPlayer( ply ) / Entity:GetPlayer().
-//
-// The minecraft addon defines ENT:SetPlayer/GetPlayer (self.Owner = ply) on
-// every one of its block classes, and its per-player block-limit loop
-// (weapons/minecraft_swep/shared.lua:617) calls GetPlayer() on every block
-// entity in the map.  On an instance whose Lua class table is not reachable
-// those resolved to nil and aborted the whole attack.  These C++ fallbacks
-// store/read the same "Owner" per-entity field the ENT implementations use, so
-// behaviour is identical whether or not the script pair resolves first.
-//-----------------------------------------------------------------------------
-static int CBaseEntity_SetPlayer (lua_State *L) {
-  CBaseEntity *pEntity = luaL_checkentity(L, 1);
-
-  if ( pEntity->m_nTableReference < 0 ||
-       !lua_isrefvalid( L, pEntity->m_nTableReference ) )
-  {
-    if ( pEntity->m_nTableReference > 0 )
-      lua_unref( L, pEntity->m_nTableReference );
-    lua_newtable( L );
-    pEntity->m_nTableReference = luaL_ref( L, LUA_REGISTRYINDEX );
-  }
-  lua_getref( L, pEntity->m_nTableReference );
-  lua_pushvalue( L, 2 );            // ply (nil/NULL clears)
-  lua_setfield( L, -2, "Owner" );
-  lua_pop( L, 1 );
-  return 0;
-}
-
-static int CBaseEntity_GetPlayer (lua_State *L) {
-  CBaseEntity *pEntity = luaL_checkentity(L, 1);
-  if (pEntity->m_nTableReference < 0)
-  {
-    lua_pushnil(L);
-    return 1;
-  }
-  lua_getref(L, pEntity->m_nTableReference);
-  if ( !lua_istable(L, -1) )
-  {
-    lua_pop(L, 1);
-    lua_pushnil(L);
-    return 1;
-  }
-  lua_getfield(L, -1, "Owner");
-  lua_remove(L, -2);
-  return 1;
-}
-
-//-----------------------------------------------------------------------------
 // HL2SB GMod compat: Entity:SetNotSolid( notSolid ).
 //
 // The minecraft addon toggles collision on signs and special blocks through it
@@ -1910,29 +1902,24 @@ static int CBaseEntity_SetNotSolid (lua_State *L) {
 }
 
 static int CBaseEntity_GetModel (lua_State *L) {
-  // HL2SB: lua_pushstring(L, NULL) pushes NIL, so a modelless entity (viewmodel
-  // right after deploy, before its networked modelindex lands) answered nil and
-  // the minecraft SWEP's clientModel:SetModel( VM:GetModel() ) raised
-  // "bad argument #1 to 'SetModel' (string expected, got nil)".  GMod answers
-  // the empty string here.
-  const char *pszModelName = STRING( luaL_checkentity(L, 1)->GetModelName() );
-
-  // HL2SB (2026-09-25): the LOCAL PLAYER answers an empty model-name string on
-  // the client (its model is applied by index and the name field never fills),
-  // so First Person Body read GetModel( ply ) == "" forever and never created
-  // the body.  When the name field is empty but a model pointer exists, derive
-  // the path from the model itself.
-  if ( pszModelName == NULL || pszModelName[0] == 0 )
+  CBaseEntity *pEntity = luaL_checkentity(L, 1);
+  CBaseCombatWeapon *pWeapon = pEntity->MyCombatWeaponPointer();
+  const char *pszModelName = pWeapon ? pWeapon->GetWorldModel() : STRING( pEntity->GetModelName() );
+#ifdef CLIENT_DLL
+  // The client can receive the model index before its name.
+  if ( !pWeapon && ( !pszModelName || !*pszModelName ) )
   {
-    const model_t *pModel = luaL_checkentity(L, 1)->GetModel();
+    const model_t *pModel = pEntity->GetModel();
     if ( pModel )
       pszModelName = modelinfo->GetModelName( pModel );
   }
-
-  if ( pszModelName == NULL )
-    pszModelName = "";
+#endif
+  // An empty string is truthy in Lua. Model-less entities return no values
+  // so Initialize can choose a default model. Weapons always return a string.
+  if ( !pWeapon && ( !pszModelName || !*pszModelName ) )
+    return 0;
   char normalizedModelName[512];
-  Q_strncpy( normalizedModelName, pszModelName, sizeof( normalizedModelName ) );
+  Q_strncpy( normalizedModelName, pszModelName ? pszModelName : "", sizeof( normalizedModelName ) );
   Q_FixSlashes( normalizedModelName, '/' );
   Q_strlower( normalizedModelName );
   lua_pushstring(L, normalizedModelName);
@@ -2294,7 +2281,8 @@ static int CBaseEntity_GetTextureFrameIndex (lua_State *L) {
 
 static int CBaseEntity_GetTouchTrace (lua_State *L) {
   trace_t tr = CBaseEntity::GetTouchTrace();
-  lua_pushtrace(L, tr);
+  lua_createtable( L, 0, 24 );
+  lua_writetraceresult( L, lua_gettop( L ), tr );
   return 1;
 }
 
@@ -2928,7 +2916,7 @@ static int CBaseEntity_IsInWorld (lua_State *L) {
 }
 
 static int CBaseEntity_IsMarkedForDeletion (lua_State *L) {
-  lua_pushboolean(L, luaL_checkentity(L, 1)->IsMarkedForDeletion());
+  lua_pushboolean( L, LuaEntityPendingRemoval( luaL_checkentity( L, 1 ) ) );
   return 1;
 }
 
@@ -3386,7 +3374,17 @@ static int CBaseEntity_Remove (lua_State *L) {
   for (int i = 0; i < ARRAYSIZE(protectedClasses); ++i)
     if (Q_strcmp(entity->GetClassname(), protectedClasses[i]) == 0)
       return 0;
+#ifdef CLIENT_DLL
   entity->Remove();
+#else
+  if ( !LuaEntityPendingRemoval( entity ) )
+  {
+    s_LuaEntityRemovals.AddToTail( EHANDLE( entity ) );
+    if ( !entity->VPhysicsGetObject() || !PhysIsInCallback() )
+      entity->AddSolidFlags( FSOLID_NOT_SOLID );
+    entity->AddEffects( EF_NODRAW );
+  }
+#endif
   return 0;
 }
 
@@ -3627,22 +3625,37 @@ static int CBaseEntity_SetClassname (lua_State *L) {
   return 0;
 }
 
-static int CBaseEntity_SetCollisionBounds (lua_State *L) {
-  luaL_checkentity(L, 1)->SetCollisionBounds(luaL_checkvector(L, 2), luaL_checkvector(L, 3));
+static int SetLuaCollisionBounds( lua_State *L, bool bWorldSpace ) {
+  CBaseEntity *pEntity = luaL_checkentity( L, 1 );
+  Vector vecFirst = luaL_checkvector( L, 2 );
+  Vector vecSecond = luaL_checkvector( L, 3 );
+  // World-space bounds are axis-aligned. Only translate their origin.
+  if ( bWorldSpace )
+  {
+    vecFirst -= pEntity->GetAbsOrigin();
+    vecSecond -= pEntity->GetAbsOrigin();
+  }
+
+  // Lua accepts opposite corners in either order on each axis.
+  Vector vecMins, vecMaxs;
+  VectorMin( vecFirst, vecSecond, vecMins );
+  VectorMax( vecFirst, vecSecond, vecMaxs );
+  if ( luaL_testudata( L, 4, "Vector" ) )
+  {
+    const Vector &vecOffset = luaL_checkvector( L, 4 );
+    vecMins -= vecOffset;
+    vecMaxs -= vecOffset;
+  }
+  pEntity->SetCollisionBounds( vecMins, vecMaxs );
   return 0;
 }
 
+static int CBaseEntity_SetCollisionBounds (lua_State *L) {
+  return SetLuaCollisionBounds( L, false );
+}
+
 static int CBaseEntity_SetCollisionBoundsWS (lua_State *L) {
-  CBaseEntity *pEntity = luaL_checkentity( L, 1 );
-  Vector mins = luaL_checkvector( L, 2 ) - pEntity->GetAbsOrigin();
-  Vector maxs = luaL_checkvector( L, 3 ) - pEntity->GetAbsOrigin();
-  Vector localMins, localMaxs;
-  matrix3x4_t transform;
-  AngleMatrix( pEntity->GetAbsAngles(), transform );
-  VectorITransform( mins, transform, localMins );
-  VectorITransform( maxs, transform, localMaxs );
-  pEntity->SetCollisionBounds( localMins, localMaxs );
-  return 0;
+  return SetLuaCollisionBounds( L, true );
 }
 
 static int CBaseEntity_SetCollisionGroup (lua_State *L) {
@@ -3732,8 +3745,7 @@ static int CBaseEntity_SetModel (lua_State *L) {
   // re-models its viewmodel in the same frame the weapon deploys -- the server
   // already precached the block model, but the client's model dictionary may
   // not have the string-table entry yet, GetModelIndex() is -1 and
-  // C_BaseAnimating::SetModel fails, leaving the VM modelless (GetModel() ""
-  // via the fix below and -- before it -- nil).  Load on demand exactly like
+  // C_BaseAnimating::SetModel fails, leaving the VM modelless. Load on demand like
   // the ClientsideModel path (lbaseflex_shared.cpp) does.
   CBaseEntity *pEntity = luaL_checkentity(L, 1);
   const char *pszModel = luaL_checkstring(L, 2);
@@ -4279,7 +4291,14 @@ static int CBaseEntity_ShouldSavePhysics (lua_State *L) {
 }
 
 static int CBaseEntity_Spawn (lua_State *L) {
-  luaL_checkentity(L, 1)->Spawn();
+  CBaseEntity *pEntity = luaL_checkentity(L, 1);
+  if ( LuaEntityPendingRemoval( pEntity ) )
+    return 0;
+#ifdef CLIENT_DLL
+  pEntity->Spawn();
+#else
+  DispatchSpawn( pEntity );
+#endif
   return 0;
 }
 
@@ -5562,6 +5581,35 @@ static int CBaseEntity_WorldSpaceAABB (lua_State *L) {
   lua_pushvector( L, vMins );
   lua_pushvector( L, vMaxs );
   return 2;
+}
+
+static int CBaseEntity_GetSurroundingBounds (lua_State *L) {
+  CBaseEntity *pEntity = luaL_checkentity( L, 1 );
+  Vector vecMins, vecMaxs;
+  pEntity->CollisionProp()->WorldSpaceSurroundingBounds( &vecMins, &vecMaxs );
+  lua_pushvector( L, vecMins );
+  lua_pushvector( L, vecMaxs );
+  return 2;
+}
+
+static int CBaseEntity_SetSurroundingBounds (lua_State *L) {
+  CBaseEntity *pEntity = luaL_checkentity( L, 1 );
+  const Vector &vecFirst = luaL_checkvector( L, 2 );
+  const Vector &vecSecond = luaL_checkvector( L, 3 );
+  Vector vecMins, vecMaxs;
+  VectorMin( vecFirst, vecSecond, vecMins );
+  VectorMax( vecFirst, vecSecond, vecMaxs );
+  pEntity->CollisionProp()->SetSurroundingBoundsType( USE_SPECIFIED_BOUNDS, &vecMins, &vecMaxs );
+  return 0;
+}
+
+static int CBaseEntity_SetSurroundingBoundsType (lua_State *L) {
+  CBaseEntity *pEntity = luaL_checkentity( L, 1 );
+  const int iType = luaL_checkint( L, 2 );
+  // Explicit bounds require both vectors and are only set by SetSurroundingBounds.
+  if ( iType == USE_OBB_COLLISION_BOUNDS || iType == USE_HITBOXES )
+    pEntity->CollisionProp()->SetSurroundingBoundsType( static_cast<SurroundingBoundsType_t>( iType ) );
+  return 0;
 }
 
 static int CBaseEntity_WorldToEntitySpace (lua_State *L) {
@@ -7045,13 +7093,14 @@ static int CBaseEntity_SetUseType (lua_State *L) {
   CBaseEntity *pEntity = luaL_checkentity(L, 1);
   const int type = (int)luaL_checknumber(L, 2);
   CBaseScripted *pScripted = dynamic_cast<CBaseScripted *>(pEntity);
-  if ( pScripted ) {
-    int caps = FCAP_CONTINUOUS_USE;
-    if ( type == 1 ) caps = FCAP_ONOFF_USE;
-    else if ( type == 2 ) caps = FCAP_DIRECTIONAL_USE;
-    else if ( type == 3 ) caps = FCAP_IMPULSE_USE;
+  int caps = FCAP_CONTINUOUS_USE;
+  if ( type == 1 ) caps = FCAP_ONOFF_USE;
+  else if ( type == 2 ) caps = FCAP_DIRECTIONAL_USE;
+  else if ( type == 3 ) caps = FCAP_IMPULSE_USE;
+  if ( pScripted )
     HL2SB_SetScriptedUseCaps( pScripted, caps );
-  }
+  else
+    LuaNPCSetUseCaps( pEntity, caps );
   return 0;
 }
 #endif
@@ -8070,9 +8119,6 @@ static const luaL_Reg CBaseEntitymeta[] = {
   {"GetParametersForSound", CBaseEntity_GetParametersForSound},
   {"GetPredictionPlayer", CBaseEntity_GetPredictionPlayer},
   {"GetPredictionRandomSeed", CBaseEntity_GetPredictionRandomSeed},
-  // HL2SB GMod compat: Owner-field based fallbacks (see CBaseEntity_SetPlayer).
-  {"GetPlayer", CBaseEntity_GetPlayer},
-  {"SetPlayer", CBaseEntity_SetPlayer},
   {"GetRangeTo", CBaseEntity_GetRangeTo},
   // HL2SB: Entity:GetTable - the per-entity Lua field table, the same table the
   // engine __newindex writes.  The C function existed here for a while but was
@@ -8361,6 +8407,9 @@ static const luaL_Reg CBaseEntitymeta[] = {
   {"WorldAlignMaxs", CBaseEntity_WorldAlignMaxs},
   {"WorldAlignMins", CBaseEntity_WorldAlignMins},
   {"WorldAlignSize", CBaseEntity_WorldAlignSize},
+  {"GetSurroundingBounds", CBaseEntity_GetSurroundingBounds},
+  {"SetSurroundingBounds", CBaseEntity_SetSurroundingBounds},
+  {"SetSurroundingBoundsType", CBaseEntity_SetSurroundingBoundsType},
   {"WorldSpaceAABB", CBaseEntity_WorldSpaceAABB},
   {"WorldSpaceCenter", CBaseEntity_WorldSpaceCenter},
   {"WorldToEntitySpace", CBaseEntity_WorldToEntitySpace},
@@ -8525,8 +8574,10 @@ static int luasrc_ents_Create (lua_State *L) {
     }
     else
     {
-      if ( hl2sb_dev_msgs.GetBool() ) luasrc_LuaWarnMsgF( "[HL2SB] ents.Create('%s'): created a non-scripted '%s' - no Lua class will be bound\n",
+#ifndef CLIENT_DLL
+      if ( hl2sb_dev_msgs.GetBool() && !IsLuaEntityFactory( pszClassName ) ) luasrc_LuaWarnMsgF( "[HL2SB] ents.Create('%s'): created a non-scripted '%s' - no Lua class will be bound\n",
         pszClassName, pEntity->GetClassname() );
+#endif
     }
   }
 
