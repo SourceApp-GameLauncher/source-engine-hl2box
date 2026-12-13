@@ -1,4 +1,4 @@
-//===== Copyright © 1996-2005, Valve Corporation, All rights reserved. ======//
+//===== Copyright 漏 1996-2005, Valve Corporation, All rights reserved. ======//
 //
 // Purpose: Contains the implementation of Lua for scripting.
 //
@@ -6,6 +6,7 @@
 
 #include "cbase.h"
 #include "filesystem.h"
+#include <string>
 // HL2SB (sbrust): wall-clock for the hl2sb_lua.log entry timestamps.
 #include <time.h>
 
@@ -58,7 +59,7 @@ extern "C" __declspec( dllimport ) unsigned short __stdcall
 #include "mountaddons.h"
 
 // HL2SB: defined in mountaddons.cpp but deliberately kept out of its header --
-// a local declaration here keeps this a .cpp-only change (AGENTS.md §2: editing
+// a local declaration here keeps this a .cpp-only change (AGENTS.md 搂2: editing
 // a .h triggers a full tree rebuild).
 bool HL2SB_IsAddonDisabled( const char *pszAddonName );
 bool HL2SB_IsDisabledWorkshopAddonPath( const char *path );
@@ -415,8 +416,43 @@ enum LuaFileLoadMode
   LUA_FILE_COMPILE,
   LUA_FILE_REQUIRE,
 };
-static int HL2SB_LoadLuaFile( lua_State *L, const char *filename, LuaFileLoadMode mode );
-static int HL2SB_LoadBootstrapModule( lua_State *state, const char *filename, const char *name );
+// FileExists opens and closes the file. Keep the winning handle from the
+// include search instead, together with its actual addon for policy checks.
+// The handle never survives into execution of the script.
+struct LuaScriptFile
+{
+  LuaScriptFile() : handle( NULL ) { path[0] = '\0'; }
+  ~LuaScriptFile() { Close(); }
+  LuaScriptFile( const LuaScriptFile & ) = delete;
+  LuaScriptFile &operator=( const LuaScriptFile & ) = delete;
+
+  bool Open( const char *name )
+  {
+    Assert( !handle );
+    if ( !g_pFullFileSystem ) return false;
+    char *resolved = NULL;
+    handle = g_pFullFileSystem->OpenEx( name, "rb", 0, "MOD", &resolved );
+    // Memory hits may have no path and VPKs return only the virtual name.
+    if ( handle && resolved && V_IsAbsolutePath( resolved ) )
+      Q_strncpy( path, resolved, sizeof( path ) );
+    else if ( handle )
+      g_pFullFileSystem->RelativePathToFullPath( name, "MOD", path, sizeof( path ) );
+    if ( resolved ) free( resolved ); // CFileOpenInfo::SetResolvedFilename uses strdup.
+    return handle != NULL;
+  }
+
+  void Close()
+  {
+    if ( handle ) g_pFullFileSystem->Close( handle );
+    handle = NULL;
+  }
+
+  FileHandle_t handle;
+  char path[MAX_PATH];
+};
+
+static int HL2SB_LoadLuaFile( lua_State *L, const char *filename, LuaFileLoadMode mode, LuaScriptFile *opened = NULL );
+static int HL2SB_LoadBootstrapModule( lua_State *state, const char *filename, const char *name, LuaScriptFile *opened = NULL );
 
 static int HL2SB_MountedLuaModuleSearcher( lua_State *L )
 {
@@ -462,6 +498,8 @@ static int HL2SB_IncludeFile (lua_State *L, bool execute) {
   const char *name = luaL_checkstring(L, 1);
   char filename[MAX_PATH] = { 0 }, normalized[MAX_PATH];
   bool found = false;
+  LuaScriptFile source;
+  char lastMiss[MAX_PATH] = { 0 };
 
   // A helper such as vgui.RegisterFile can call include for its caller.
   // Search Lua frames until the relative file exists, skipping C frames.
@@ -476,7 +514,9 @@ static int HL2SB_IncludeFile (lua_State *L, bool execute) {
     Q_snprintf(candidate, sizeof(candidate), "%s/%s", directory, name);
     LuaNormalizeDots(candidate, normalized, sizeof(normalized));
     LuaMakeRelative(normalized, sizeof(normalized));
-    if (LuaFileExists(normalized)) {
+    // Recursive loaders often add several frames from the same directory.
+    if (lastMiss[0] && !Q_strcmp(lastMiss, normalized)) continue;
+    if (source.Open(normalized)) {
       Q_strncpy(filename, normalized, sizeof(filename));
       found = true;
       break;
@@ -486,6 +526,7 @@ static int HL2SB_IncludeFile (lua_State *L, bool execute) {
       found = true;
       break;
     }
+    Q_strncpy(lastMiss, normalized, sizeof(lastMiss));
   }
   if (!found) {
     const char *roots[] = { "lua/%s", "lua/includes/%s", "gamemodes/%s", "%s" };
@@ -494,7 +535,8 @@ static int HL2SB_IncludeFile (lua_State *L, bool execute) {
       Q_snprintf(candidate, sizeof(candidate), roots[i], name);
       LuaNormalizeDots(candidate, normalized, sizeof(normalized));
       LuaMakeRelative(normalized, sizeof(normalized));
-      if (LuaFileExists(normalized)) {
+      if (lastMiss[0] && !Q_strcmp(lastMiss, normalized)) continue;
+      if (source.Open(normalized)) {
         Q_strncpy(filename, normalized, sizeof(filename));
         found = true;
         break;
@@ -507,7 +549,7 @@ static int HL2SB_IncludeFile (lua_State *L, bool execute) {
     // The built-in bootstrap also includes util.lua by name. Reusing its
     // bootstrap entry keeps its Lua predicates bound to the original type().
     if ( !Q_stricmp( filename, LUA_PATH_INCLUDES "/util.lua" ) ) {
-      HL2SB_LoadBootstrapModule( L, filename, "util.lua" );
+      HL2SB_LoadBootstrapModule( L, filename, "util.lua", &source );
       return 0;
     }
     lua_getfield( L, LUA_REGISTRYINDEX, s_pInitialLuaIncludes );
@@ -522,12 +564,12 @@ static int HL2SB_IncludeFile (lua_State *L, bool execute) {
       // The stock entry point includes net.lua again after the native preload.
       // Executing it twice clears the receivers that the preloaded modules own.
       if ( !Q_stricmp( filename, LUA_PATH_EXTENSIONS "/net.lua" ) ) {
-        HL2SB_LoadBootstrapModule( L, filename, "net.lua" );
+        HL2SB_LoadBootstrapModule( L, filename, "net.lua", &source );
         return 0;
       }
     }
   }
-  if ( HL2SB_LoadLuaFile( L, filename, execute ? LUA_FILE_EXECUTE : LUA_FILE_COMPILE ) != 0 ) {
+  if ( HL2SB_LoadLuaFile( L, filename, execute ? LUA_FILE_EXECUTE : LUA_FILE_COMPILE, &source ) != 0 ) {
     lua_settop( L, nTop );
     return 0;
   }
@@ -1244,6 +1286,8 @@ void luasrc_LuaLogToFile( const char *pszText, char cSeverity )
 	g_pFullFileSystem->Close( fh );
 }
 
+static std::string FormatLuaErrorReport( const char *message, const char *stack );
+
 static void HL2SB_LuaConsoleError( const char *pszText, bool bNewline, bool bFullError = false )
 {
 	if ( pszText == NULL )
@@ -1259,6 +1303,12 @@ static void HL2SB_LuaConsoleError( const char *pszText, bool bNewline, bool bFul
 #else
 		const Color clrError( 156, 241, 255, 255 );
 #endif
+		if ( const char *stack = strstr( pszMessage, "\nstack traceback:" ) )
+		{
+			const std::string report = FormatLuaErrorReport( pszMessage, stack );
+			ConColorMsg( 0, clrError, "[ERROR] %s", report.c_str() );
+			return;
+		}
 		const int nTextLength = Q_strlen( pszMessage );
 		const bool bAppendNewline = bNewline && ( nTextLength == 0 || pszMessage[ nTextLength - 1 ] != '\n' );
 		ConColorMsg( 0, clrError, "[ERROR] %s%s", pszMessage, bAppendNewline ? "\n" : "" );
@@ -1302,22 +1352,23 @@ LUA_API void luasrc_LuaErrorMsg (const char *pszText)
 	// time).  Collapse identical repeats: print the first three, then one
 	// "(repeated N times)" banner every 200th.  A different message resets the
 	// counter, so interleaved errors still all get through.
-	static char s_szLastErr[512] = "";
+	static std::string lastError;
+	std::string collapsed;
 	static int  s_nRepeats = 0;
-	if ( s_szLastErr[0] != '\0' &&
-	     Q_strnicmp( pszText, s_szLastErr, sizeof( s_szLastErr ) - 1 ) == 0 )
+	if ( !lastError.empty() && lastError == pszText )
 	{
 		++s_nRepeats;
 		if ( s_nRepeats > 3 && ( s_nRepeats % 200 ) != 0 )
 			return;
-		char szCollapsed[ 768 ];
-		Q_snprintf( szCollapsed, sizeof( szCollapsed ), "%s  (repeated %d times)",
-			pszText, s_nRepeats );
-		pszText = szCollapsed;
+		collapsed = lastError;
+		const size_t lineEnd = collapsed.find_first_of( "\r\n" );
+		collapsed.insert( lineEnd == std::string::npos ? collapsed.size() : lineEnd,
+			"  (repeated " + std::to_string( s_nRepeats ) + " times)" );
+		pszText = collapsed.c_str();
 	}
 	else
 	{
-		Q_strncpy( s_szLastErr, pszText, sizeof( s_szLastErr ) );
+		lastError = pszText;
 		s_nRepeats = 1;
 	}
 
@@ -1866,17 +1917,10 @@ struct HL2SB_LuaErrorGroup_t
 {
 	CUtlString m_addon;      // addon folder name, or "Other"
 	CUtlVector<HL2SB_LuaErrorItem_t> m_items;
-	int m_total;             // all errors in this group, counted or dropped
+	int m_total;             // includes repeat occurrences
 };
 
 static CUtlVector<HL2SB_LuaErrorGroup_t> g_HL2SBLuaErrors;
-
-// Limits: the viewer is for triage, not an archive.  Anything past these is
-// still counted (m_total / m_count) but its text is dropped.
-static const int HL2SB_LUAERR_MAX_GROUPS      = 32;
-static const int HL2SB_LUAERR_MAX_ITEMS_GROUP = 16;
-static const int HL2SB_LUAERR_MAX_MSG         = 512;
-static const int HL2SB_LUAERR_MAX_TRACEBACK   = 2048;
 
 static const char *HL2SB_ErrorRealmName( HL2SBLuaErrorRealm realm )
 {
@@ -1920,6 +1964,35 @@ static HL2SBLuaErrorRealm HL2SB_GetErrorRealm( lua_State *state )
 // names delivered to Lua. Virtual paths resolve through the active MOD mount.
 extern bool HL2SB_LocalGameRelativePath( const char *absolute, char *relative, size_t capacity );
 
+// Recursive table serialization often reports every frame from the same Lua
+// file. Cache even a negative lookup, but recheck mounts on the next frame.
+static bool ResolveLuaErrorAddon( const char *filename, char *out, size_t capacity )
+{
+	static int cachedFrame = -1;
+	static char cachedFile[MAX_PATH];
+	static char cachedAddon[MAX_PATH];
+	if ( !gpGlobals || cachedFrame != gpGlobals->framecount || Q_strcmp( cachedFile, filename ) )
+	{
+		cachedFrame = gpGlobals ? gpGlobals->framecount : -1;
+		Q_strncpy( cachedFile, filename, sizeof( cachedFile ) );
+		cachedAddon[0] = '\0';
+		char fullPath[MAX_PATH], fromGame[MAX_PATH];
+		if ( filesystem->RelativePathToFullPath( filename, "MOD", fullPath, sizeof( fullPath ) ) &&
+			HL2SB_LocalGameRelativePath( fullPath, fromGame, sizeof( fromGame ) ) &&
+			!V_strnicmp( fromGame, "addons/", 7 ) )
+		{
+			const char *name = fromGame + 7;
+			const char *end = strchr( name, '/' );
+			if ( end && end != name )
+				V_strncpy( cachedAddon, name, end - name + 1 );
+		}
+	}
+	if ( !cachedAddon[0] || size_t( Q_strlen( cachedAddon ) ) >= capacity )
+		return false;
+	Q_strncpy( out, cachedAddon, capacity );
+	return true;
+}
+
 static void HL2SB_ErrorAddonFromTraceback( const char *pszTraceback, char *pszOut, size_t outLen )
 {
 	Q_strncpy( pszOut, "Other", outLen );
@@ -1952,48 +2025,28 @@ static void HL2SB_ErrorAddonFromTraceback( const char *pszTraceback, char *pszOu
 			( !V_strnicmp( line, "lua/", 4 ) || !V_strnicmp( line, "gamemodes/", 10 ) ) )
 		{
 			const size_t length = extension + 4 - line;
-			char filename[MAX_PATH], fullPath[MAX_PATH], fromGame[MAX_PATH];
+			char filename[MAX_PATH];
 			if ( length < sizeof( filename ) )
 			{
 				V_memcpy( filename, line, length );
 				filename[length] = '\0';
-				if ( filesystem->RelativePathToFullPath( filename, "MOD", fullPath, sizeof( fullPath ) ) &&
-					HL2SB_LocalGameRelativePath( fullPath, fromGame, sizeof( fromGame ) ) &&
-					!V_strnicmp( fromGame, "addons/", 7 ) )
-				{
-					const char *name = fromGame + 7;
-					const char *end = strchr( name, '/' );
-					if ( end && end != name && size_t( end - name ) < outLen )
-					{
-						V_strncpy( pszOut, name, end - name + 1 );
-						return;
-					}
-				}
+				if ( ResolveLuaErrorAddon( filename, pszOut, outLen ) )
+					return;
 			}
 		}
 		line = newline ? newline + 1 : NULL;
 	}
 }
 
-static bool HL2SB_StoreLuaError( HL2SBLuaErrorRealm realm, const char *pszError, const char *pszTraceback )
+static void HL2SB_StoreLuaError( HL2SBLuaErrorRealm realm, const char *pszError, const char *pszTraceback, const char *szAddon )
 {
 	if ( !pszError )
 		pszError = "(no error message)";
 
-	char szAddon[128];
-	HL2SB_ErrorAddonFromTraceback( pszTraceback, szAddon, sizeof( szAddon ) );
-
 	// The list shows one line per error; the traceback keeps the full report.
-	char szMsg[ HL2SB_LUAERR_MAX_MSG ];
-	Q_strncpy( szMsg, pszError, sizeof( szMsg ) );
-	szMsg[ sizeof( szMsg ) - 1 ] = '\0';
-	char *pszNL = strchr( szMsg, '\n' );
-	if ( pszNL )
-		*pszNL = '\0';
-
-	char szTrace[ HL2SB_LUAERR_MAX_TRACEBACK ];
-	Q_strncpy( szTrace, pszTraceback ? pszTraceback : "", sizeof( szTrace ) );
-	szTrace[ sizeof( szTrace ) - 1 ] = '\0';
+	CUtlString szMsg;
+	szMsg.SetDirect( pszError, static_cast<int>( strcspn( pszError, "\n" ) ) );
+	const char *szTrace = pszTraceback ? pszTraceback : "";
 
 	HL2SB_LuaErrorGroup_t *pGroup = NULL;
 	for ( int i = 0; i < g_HL2SBLuaErrors.Count(); ++i )
@@ -2006,8 +2059,6 @@ static bool HL2SB_StoreLuaError( HL2SBLuaErrorRealm realm, const char *pszError,
 	}
 	if ( !pGroup )
 	{
-		if ( g_HL2SBLuaErrors.Count() >= HL2SB_LUAERR_MAX_GROUPS )
-			return false;
 		int idx = g_HL2SBLuaErrors.AddToTail();
 		g_HL2SBLuaErrors[idx].m_addon = szAddon;
 		g_HL2SBLuaErrors[idx].m_total = 0;
@@ -2022,27 +2073,22 @@ static bool HL2SB_StoreLuaError( HL2SBLuaErrorRealm realm, const char *pszError,
 		if ( item.m_realm == realm && !Q_strcmp( item.m_msg, szMsg ) && !Q_strcmp( item.m_traceback, szTrace ) )
 		{
 			++item.m_count;
-			return true;
+			return;
 		}
 	}
-
-	if ( pGroup->m_items.Count() >= HL2SB_LUAERR_MAX_ITEMS_GROUP )
-		return false;
 
 	int idx = pGroup->m_items.AddToTail();
 	pGroup->m_items[idx].m_msg = szMsg;
 	pGroup->m_items[idx].m_traceback = szTrace;
 	pGroup->m_items[idx].m_realm = realm;
 	pGroup->m_items[idx].m_count = 1;
-	return true;
 }
 
-static void HL2SB_RecordLuaError( lua_State *state, const char *error, const char *traceback )
+static void HL2SB_RecordLuaError( lua_State *state, const char *error, const char *traceback, const char *addon )
 {
 	const HL2SBLuaErrorRealm realm = HL2SB_GetErrorRealm( state );
 	const char *message = error ? error : "(no error message)";
-	if ( !HL2SB_StoreLuaError( realm, message, traceback ) )
-		return;
+	HL2SB_StoreLuaError( realm, message, traceback, addon );
 #ifndef CLIENT_DLL
 	if ( !engine || engine->IsDedicatedServer() )
 		return;
@@ -2137,15 +2183,15 @@ static int HL2SB_LuaReportError( lua_State *L )
 // the table shape scripts expect.  Frames are the tab-indented lines; the two
 // non-indented leading lines (the message and "stack traceback:") are not
 // frames.
-static void HL2SB_PushErrorStackLua( lua_State *L, const char *pszTraceback )
+template <typename Visitor>
+static void ForEachLuaErrorFrame( const char *pszTraceback, Visitor visit )
 {
-	lua_newtable( L );
 	if ( !pszTraceback )
 		return;
 
 	int iFrame = 0;
 	const char *p = pszTraceback;
-	while ( p && *p && iFrame < 16 )
+	while ( p && *p )
 	{
 		const char *pEol = strchr( p, '\n' );
 		size_t nLen = pEol ? (size_t)( pEol - p ) : strlen( p );
@@ -2206,14 +2252,39 @@ static void HL2SB_PushErrorStackLua( lua_State *L, const char *pszTraceback )
 			}
 		}
 
-		lua_newtable( L );
-		lua_pushstring( L, szFile );      lua_setfield( L, -2, "File" );
-		lua_pushinteger( L, iLineNo );    lua_setfield( L, -2, "Line" );
-		lua_pushstring( L, szFunc );      lua_setfield( L, -2, "Function" );
-		lua_rawseti( L, -2, ++iFrame );
-
+		visit( ++iFrame, szFile, iLineNo, szFunc );
 		p = pEol ? pEol + 1 : NULL;
 	}
+}
+
+static std::string FormatLuaErrorReport( const char *message, const char *stack )
+{
+	std::string report( message, stack );
+	if ( report.empty() || report.back() != '\n' )
+		report += '\n';
+	ForEachLuaErrorFrame( stack, [&]( int number, const char *file, int line, const char *function )
+	{
+		report.append( number + 1, ' ' );
+		report += std::to_string( number ) + ". ";
+		report += *function ? function : "unknown";
+		report += " - ";
+		report += *file ? file : "filename";
+		report += ":" + std::to_string( line ) + "\n";
+	} );
+	return report;
+}
+
+static void HL2SB_PushErrorStackLua( lua_State *L, const char *pszTraceback )
+{
+	lua_newtable( L );
+	ForEachLuaErrorFrame( pszTraceback, [L]( int number, const char *file, int line, const char *function )
+	{
+		lua_createtable( L, 0, 3 );
+		lua_pushstring( L, file );     lua_setfield( L, -2, "File" );
+		lua_pushinteger( L, line );    lua_setfield( L, -2, "Line" );
+		lua_pushstring( L, function ); lua_setfield( L, -2, "Function" );
+		lua_rawseti( L, -2, number );
+	} );
 }
 
 // Declared here so the registrar below can publish it; defined next to the
@@ -2284,34 +2355,31 @@ void HL2SB_DispatchLuaErrorHooks( lua_State *L, const char *pszError, const char
 	// Lua-side path passes what it captured); if not, build it here -- level 0,
 	// because this runs from C, which is not a CallInfo frame, so level 1 would
 	// drop the very frame that raised the error.
-	char szTraceback[2048];
-	char szMessage[HL2SB_LUAERR_MAX_MSG];
+	CUtlString szTraceback;
+	CUtlString szMessage;
 	const char *pStack = pszError ? strstr( pszError, "\nstack traceback:" ) : NULL;
 	if ( pStack )
 	{
 		if ( !pszTraceback )
 			pszTraceback = pszError;
-		const size_t size = MIN( (size_t)( pStack - pszError ), sizeof( szMessage ) - 1 );
-		memcpy( szMessage, pszError, size );
-		szMessage[size] = '\0';
-		pszError = szMessage;
+		szMessage.SetDirect( pszError, static_cast<int>( pStack - pszError ) );
+		pszError = szMessage.Get();
 	}
-	szTraceback[0] = '\0';
-	if ( pszTraceback != NULL )
-	{
-		Q_strncpy( szTraceback, pszTraceback, sizeof( szTraceback ) );
-	}
+	if ( pszTraceback )
+		szTraceback = pszTraceback;
 	else
 	{
-		luaL_traceback(L, L, pszError, 0);
-		if (lua_isstring(L, -1))
-			Q_strncpy(szTraceback, lua_tostring(L, -1), sizeof(szTraceback));
-		lua_pop(L, 1);
+		luaL_traceback( L, L, pszError, 0 );
+		if ( lua_isstring( L, -1 ) )
+			szTraceback = lua_tostring( L, -1 );
+		lua_pop( L, 1 );
 	}
 
 	// Feed the process-wide collector BEFORE the hooks -- a hook may error
 	// itself (the guard above only stops recursion of THIS function).
-	HL2SB_RecordLuaError( L, pszError, szTraceback );
+	char szErrAddon[128];
+	HL2SB_ErrorAddonFromTraceback( szTraceback, szErrAddon, sizeof( szErrAddon ) );
+	HL2SB_RecordLuaError( L, pszError, szTraceback, szErrAddon );
 
 #ifdef CLIENT_DLL
 	// The menu callback is delivered from the UI frame, after its scripts have
@@ -2322,9 +2390,6 @@ void HL2SB_DispatchLuaErrorHooks( lua_State *L, const char *pszError, const char
 		return;
 	}
 #endif
-
-	char szErrAddon[128];
-	HL2SB_ErrorAddonFromTraceback(szTraceback, szErrAddon, sizeof(szErrAddon));
 
 	const char *pszRealm = HL2SB_ErrorRealmName( HL2SB_GetErrorRealm( L ) );
 
@@ -2372,15 +2437,25 @@ void HL2SB_FlushMenuLuaErrors()
 
 	for ( int i = 0; i < 32; ++i )
 	{
-		HL2SBLocalLuaError error;
-		if ( !HL2SB_DequeueLocalLuaError( &error ) )
+		struct MenuError
+		{
+			HL2SBLuaErrorRealm realm;
+			CUtlString message;
+			CUtlString traceback;
+		} error;
+		auto copyError = []( void *context, HL2SBLuaErrorRealm realm, const char *message, const char *traceback )
+		{
+			MenuError *out = static_cast<MenuError *>( context );
+			out->realm = realm;
+			out->message = message;
+			out->traceback = traceback;
+		};
+		if ( !HL2SB_ConsumeLocalLuaError( copyError, &error ) )
 			break;
-		if ( error.realm == HL2SB_LUA_ERROR_SERVER &&
-			!HL2SB_StoreLuaError( error.realm, error.message, error.traceback ) )
-			continue;
-
 		char addon[128];
 		HL2SB_ErrorAddonFromTraceback( error.traceback, addon, sizeof( addon ) );
+		if ( error.realm == HL2SB_LUA_ERROR_SERVER )
+			HL2SB_StoreLuaError( error.realm, error.message, error.traceback, addon );
 		g_bReportingLuaError = true;
 		LUA_CALL_HOOK_FOR_STATE_BEGIN( menu, "OnLuaError" );
 			lua_pushstring( menu, error.message );
@@ -2814,7 +2889,7 @@ static bool HL2SB_LuaMatchesServerManifest( const char *filename, char *contents
 }
 #endif
 
-static int HL2SB_LoadLuaFile (lua_State *L, const char *filename, LuaFileLoadMode mode) {
+static int HL2SB_LoadLuaFile (lua_State *L, const char *filename, LuaFileLoadMode mode, LuaScriptFile *opened) {
   const bool execute = mode == LUA_FILE_EXECUTE;
 
 	// HL2SB: an ABSOLUTE path cannot be opened with pathID "MOD" (see
@@ -2830,11 +2905,14 @@ static int HL2SB_LoadLuaFile (lua_State *L, const char *filename, LuaFileLoadMod
 	LuaMakeRelative( szRelative, sizeof( szRelative ) );
 	filename = szRelative;
 
-	char fullPath[MAX_PATH] = { 0 };
-	if ( filesystem )
-		filesystem->RelativePathToFullPath( filename, "MOD", fullPath, sizeof( fullPath ) );
+	LuaScriptFile local;
+	LuaScriptFile &source = opened ? *opened : local;
+	if ( !source.handle && filesystem && !source.Open( filename ) )
+		filesystem->RelativePathToFullPath( filename, "MOD", source.path, sizeof( source.path ) );
+	const char *fullPath = source.path;
 	if ( luasrc_PathInDisabledAddon( filename ) || luasrc_PathInDisabledAddon( fullPath ) )
 	{
+		source.Close();
 		if ( hl2sb_dev_msgs.GetBool() )
 		luasrc_LuaInfoMsgF( "[Lua] %s: addon is DISABLED - skipped\n", filename );
 		if ( mode == LUA_FILE_REQUIRE )
@@ -2856,7 +2934,7 @@ static int HL2SB_LoadLuaFile (lua_State *L, const char *filename, LuaFileLoadMod
 	// `!=` -> `~=`. String literals and comments are tracked so their
 	// contents are left untouched. Falls back to plain luaL_dofile when the
 	// file is not visible through the engine filesystem.
-	if ( !filesystem || !filesystem->FileExists( filename, "MOD" ) )
+	if ( !source.handle )
 	{
 		if ( mode == LUA_FILE_REQUIRE )
 			return HL2SB_LUA_FILE_SKIPPED;
@@ -2881,20 +2959,13 @@ static int HL2SB_LoadLuaFile (lua_State *L, const char *filename, LuaFileLoadMod
 		return iFallback;
 	}
 
-	FileHandle_t fh = g_pFullFileSystem->Open( filename, "rb", "MOD" );
-	if ( !fh )
-	{
-		luasrc_LuaWarnMsgF( "luasrc_dofile: cannot open %s\n", filename );
-		lua_pushnil( L );
-		lua_pushfstring( L, "cannot open %s: No such file or directory", filename );
-		return 2;
-	}
+	FileHandle_t fh = source.handle;
 	int nSize = g_pFullFileSystem->Size( fh );
 	char *pBuf = (char *)malloc( nSize + 1 );
 	int nRead = 0;
 	if ( pBuf )
 		nRead = g_pFullFileSystem->ReadEx( pBuf, nSize, nSize, fh );
-	g_pFullFileSystem->Close( fh );
+	source.Close();
 	if ( !pBuf )
 	{
 		Warning( "luasrc_dofile: out of memory reading %s\n", filename );
@@ -3096,7 +3167,7 @@ static bool HL2SB_ShouldLoadModule( lua_State *state, const char *name )
     return true;
 }
 
-static int HL2SB_LoadBootstrapModule( lua_State *state, const char *filename, const char *name )
+static int HL2SB_LoadBootstrapModule( lua_State *state, const char *filename, const char *name, LuaScriptFile *opened )
 {
     const int top = lua_gettop( state );
     char moduleName[128];
@@ -3118,7 +3189,7 @@ static int HL2SB_LoadBootstrapModule( lua_State *state, const char *filename, co
     if ( loaded )
         return 0;
 
-    const int status = luasrc_dofile( state, filename );
+    const int status = HL2SB_LoadLuaFile( state, filename, LUA_FILE_EXECUTE, opened );
     if ( status == 0 )
     {
         luaL_getsubtable( state, LUA_REGISTRYINDEX, "HL2SB.BootstrapModules" );
@@ -3214,18 +3285,16 @@ LUA_API void luasrc_dofolder (lua_State *L, const char *path)
 		char relative[ 512 ];
 		Q_snprintf( relative, sizeof( relative ), "%s/%s", path, s_pHL2SBFirst[ k ] );
 
-		if ( !LuaFileExists( relative ) ||
-		     ( moduleFolder && !HL2SB_ShouldLoadModule( L, s_pHL2SBFirst[k] ) ) )
+		LuaScriptFile source;
+		if ( ( moduleFolder && !HL2SB_ShouldLoadModule( L, s_pHL2SBFirst[k] ) ) ||
+		     !source.Open( relative ) )
 			continue;
-
-		char loadname[ 512 ];
-		filesystem->RelativePathToFullPath( relative, "MOD", loadname, sizeof( loadname ) );
 
 		if ( hl2sb_dev_msgs.GetBool() )
 		luasrc_LuaInfoMsgF( "[Lua]   %s  (prerequisite)\n", relative );
 		const bool bootstrapModule = moduleFolder || ( extensionFolder && !Q_stricmp( s_pHL2SBFirst[k], "net.lua" ) );
-		const int result = bootstrapModule ? HL2SB_LoadBootstrapModule( L, loadname, s_pHL2SBFirst[k] )
-		                                   : luasrc_dofile( L, loadname );
+		const int result = bootstrapModule ? HL2SB_LoadBootstrapModule( L, relative, s_pHL2SBFirst[k], &source )
+		                                   : HL2SB_LoadLuaFile( L, relative, LUA_FILE_EXECUTE, &source );
 		if ( result > 0 )
 			++nFailed;
 		if ( extensionFolder && result == 0 && lua_gettop( L ) == nTop )
@@ -3271,13 +3340,11 @@ LUA_API void luasrc_dofolder (lua_State *L, const char *path)
 			if ( !Q_stricmp( ext, "lua" ) )
 			{
 				char relative[ 512 ];
-				char loadname[ 512 ];
 				Q_snprintf( relative, sizeof( relative ), "%s/%s", path, fn );
-				filesystem->RelativePathToFullPath( relative, "MOD", loadname, sizeof( loadname ) );
 				// HL2SB: load diagnostics - "which Lua files actually ran".
 				if ( hl2sb_dev_msgs.GetBool() )
 				luasrc_LuaInfoMsgF( "[Lua]   %s\n", relative );
-				const int result = moduleFolder ? HL2SB_LoadBootstrapModule( L, loadname, fn ) : luasrc_dofile( L, loadname );
+				const int result = moduleFolder ? HL2SB_LoadBootstrapModule( L, relative, fn ) : luasrc_dofile( L, relative );
 				if ( result > 0 )
 					++nFailed;
 				if ( extensionFolder && result == 0 && lua_gettop( L ) == nTop )
@@ -3390,21 +3457,19 @@ LUA_API int luasrc_dofile_includes (lua_State *L, const char *pszName)
 	char relative[ MAX_PATH ];
 	Q_snprintf( relative, sizeof( relative ), "%s/%s", LUA_PATH_INCLUDES, pszName );
 
-	if ( !LuaFileExists( relative ) )
+	LuaScriptFile source;
+	if ( !source.Open( relative ) )
 	{
 		luasrc_LuaWarnMsgF( "[Lua] %s: not found -- GMod bootstrap NOT loaded\n", relative );
 		return 1;
 	}
-
-	char fullpath[ MAX_PATH ];
-	filesystem->RelativePathToFullPath( relative, "MOD", fullpath, sizeof( fullpath ) );
 
 	if ( hl2sb_dev_msgs.GetBool() )
 		Msg( "[Lua]   %s\n", relative );
 	if ( Q_stricmp( pszName, "init.lua" ) )
 	{
 		const int top = lua_gettop( L );
-		const int status = luasrc_dofile( L, fullpath );
+		const int status = HL2SB_LoadLuaFile( L, relative, LUA_FILE_EXECUTE, &source );
 		if ( status == 0 && lua_gettop( L ) == top &&
 		     ( !Q_strnicmp( pszName, "extensions/", sizeof( "extensions/" ) - 1 ) ||
 		       !Q_stricmp( pszName, "util/client.lua" ) || !Q_stricmp( pszName, "util/sql.lua" ) ) )
@@ -3414,7 +3479,7 @@ LUA_API int luasrc_dofile_includes (lua_State *L, const char *pszName)
 
 	lua_pushboolean( L, true );
 	lua_setfield( L, LUA_REGISTRYINDEX, s_pInitialLuaIncludes );
-	const int status = luasrc_dofile( L, fullpath );
+	const int status = HL2SB_LoadLuaFile( L, relative, LUA_FILE_EXECUTE, &source );
 	lua_pushnil( L );
 	lua_setfield( L, LUA_REGISTRYINDEX, s_pInitialLuaIncludes );
 	lua_pushnil( L );
@@ -3462,21 +3527,10 @@ LUA_API void luasrc_dofolder_sorted (lua_State *L, const char *path, bool bRecur
 	const int nTop = lua_gettop( L );
 	for ( int i = 0; i < files.Count(); ++i )
 	{
-		char loadname[ 512 ];
-		filesystem->RelativePathToFullPath( files[i].Get(), "MOD", loadname, sizeof( loadname ) );
-
-		// HL2SB: a disabled addon must not autorun even if something still
-		// mounts it (see luasrc_PathInDisabledAddon)
-		if ( luasrc_PathInDisabledAddon( loadname ) )
-		{
-			if ( hl2sb_dev_msgs.GetBool() )
-			Msg( "[Lua]   %s: addon is DISABLED - skipped\n", files[i].Get() );
-			continue;
-		}
-
+		// The common loader checks the resolved addon before executing.
 		if ( hl2sb_dev_msgs.GetBool() )
 		Msg( "[Lua]   %s\n", files[i].Get() );
-		if ( luasrc_dofile( L, loadname ) > 0 )
+		if ( luasrc_dofile( L, files[i].Get() ) > 0 )
 			++nFailed;
 		// HL2SB: a chunk that returns at top level would otherwise leave one
 		// more value on the stack per file (AGENTS.md 5.4.2).
@@ -4145,14 +4199,9 @@ static void luasrc_ResolvePendingNextBotChains (void)
 	}
 }
 
-static void luasrc_LoadOneEntity (const char *filename, const char *className)
+static void luasrc_LoadOneEntity (const char *filename, const char *className, LuaScriptFile &source)
 {
-	char fullpath[ MAX_PATH ] = { 0 };
-
-	if ( !filesystem->FileExists( filename, "MOD" ) )
-		return;
-
-	filesystem->RelativePathToFullPath( filename, "MOD", fullpath, sizeof( fullpath ) );
+	const char *fullpath = source.path;
 
 	if ( luasrc_PathInDisabledAddon( fullpath ) )
 	{
@@ -4175,7 +4224,7 @@ static void luasrc_LoadOneEntity (const char *filename, const char *className)
 	lua_setfield( L, -2, "__factory" );
 	lua_setglobal( L, "ENT" );
 
-	const int result = luasrc_dofile( L, fullpath );
+	const int result = HL2SB_LoadLuaFile( L, filename, LUA_FILE_EXECUTE, &source );
 	if ( result != 0 )
 	{
 		// HL2SB: a failed entity script used to fail SILENTLY here -- no factory,
@@ -4412,6 +4461,30 @@ static void luasrc_ClassScriptRoot( const char *path, const char *kind,
   Q_snprintf( root, size, "%s%s%s", prefix, canonical ? "" : "lua/", kind );
 }
 
+// Keep the winning file from the realm-specific / shared script lookup.
+static bool OpenClassScript( LuaScriptFile &source, char (&filename)[MAX_PATH],
+                             const char *root, const char *className )
+{
+#ifdef CLIENT_DLL
+	Q_snprintf( filename, sizeof( filename ), "%s/%s/cl_init.lua", root, className );
+#else
+	Q_snprintf( filename, sizeof( filename ), "%s/%s/init.lua", root, className );
+#endif
+	if ( source.Open( filename ) ) return true;
+	Q_snprintf( filename, sizeof( filename ), "%s/%s/shared.lua", root, className );
+	if ( !source.Open( filename ) ) return false;
+#ifndef CLIENT_DLL
+	// Shared-only classes have no server init.lua to announce the client script.
+	if ( !Q_strnicmp( filename, "lua/", 4 ) )
+	{
+		lua_getglobal( L, "AddCSLuaFile" );
+		lua_pushstring( L, filename + 4 );
+		luasrc_pcall( L, 1, 0, 0 );
+	}
+#endif
+	return true;
+}
+
 void luasrc_LoadEntities (const char *path)
 {
 	FileFindHandle_t fh;
@@ -4441,25 +4514,18 @@ void luasrc_LoadEntities (const char *path)
 		{
 			if ( g_pFullFileSystem->FindIsDirectory( fh ) )
 			{
-#ifdef CLIENT_DLL
-				Q_snprintf( filename, sizeof( filename ), "%s/%s/cl_init.lua", scriptRoot, className );
-#else
-				Q_snprintf( filename, sizeof( filename ), "%s/%s/init.lua", scriptRoot, className );
-#endif
-				// GMod compatibility: scripted entities that ship only
-				// shared.lua must still load.
-				if ( !filesystem->FileExists( filename, "MOD" ) )
-				{
-					Q_snprintf( filename, sizeof( filename ), "%s/%s/shared.lua", scriptRoot, className );
-				}
-				luasrc_LoadOneEntity( filename, className );
+				LuaScriptFile source;
+				if ( OpenClassScript( source, filename, scriptRoot, className ) )
+					luasrc_LoadOneEntity( filename, className, source );
 			}
 			else if ( luasrc_IsFlatLuaFile( fn, className, sizeof( className ) ) )
 			{
 				// GMod: "lua/entities/<name>.lua" is a complete scripted entity,
 				// registered under the file's basename.
 				Q_snprintf( filename, sizeof( filename ), "%s/%s", scriptRoot, fn );
-				luasrc_LoadOneEntity( filename, className );
+				LuaScriptFile source;
+				if ( source.Open( filename ) )
+					luasrc_LoadOneEntity( filename, className, source );
 			}
 		}
 
@@ -4551,14 +4617,9 @@ void luasrc_RunEntsOnLoaded ( void )
 ** like <name>/shared.lua -- same initial tables and folder, same
 ** weapons.Register() call, same log line.
 */
-static void luasrc_LoadOneWeapon (const char *filename, const char *className)
+static void luasrc_LoadOneWeapon (const char *filename, const char *className, LuaScriptFile &source)
 {
-	char fullpath[ MAX_PATH ] = { 0 };
-
-	if ( !filesystem->FileExists( filename, "MOD" ) )
-		return;
-
-	filesystem->RelativePathToFullPath( filename, "MOD", fullpath, sizeof( fullpath ) );
+	const char *fullpath = source.path;
 
 	if ( luasrc_PathInDisabledAddon( fullpath ) )
 	{
@@ -4598,7 +4659,7 @@ static void luasrc_LoadOneWeapon (const char *filename, const char *className)
 	lua_pushstring( L, className );
 	lua_setfield( L, -2, "ClassName" );
 	lua_setglobal( L, "SWEP" );
-	if ( luasrc_dofile( L, fullpath ) == 0 )
+	if ( HL2SB_LoadLuaFile( L, filename, LUA_FILE_EXECUTE, &source ) == 0 )
 	{
 		luasrc_NoteClassScript( className, filename, fullpath );
 		lua_getglobal( L, "SWEP" );
@@ -4681,18 +4742,9 @@ void luasrc_LoadWeapons (const char *path)
 		{
 			if ( g_pFullFileSystem->FindIsDirectory( fh ) )
 			{
-#ifdef CLIENT_DLL
-				Q_snprintf( filename, sizeof( filename ), "%s/%s/cl_init.lua", scriptRoot, className );
-#else
-				Q_snprintf( filename, sizeof( filename ), "%s/%s/init.lua", scriptRoot, className );
-#endif
-				// GMod compatibility: SWEPs that ship only shared.lua (no
-				// init.lua / cl_init.lua) must still load.
-				if ( !filesystem->FileExists( filename, "MOD" ) )
-				{
-					Q_snprintf( filename, sizeof( filename ), "%s/%s/shared.lua", scriptRoot, className );
-				}
-				luasrc_LoadOneWeapon( filename, className );
+				LuaScriptFile source;
+				if ( OpenClassScript( source, filename, scriptRoot, className ) )
+					luasrc_LoadOneWeapon( filename, className, source );
 			}
 			else if ( luasrc_IsFlatLuaFile( fn, className, sizeof( className ) ) )
 			{
@@ -4700,7 +4752,9 @@ void luasrc_LoadWeapons (const char *path)
 				// under the file's basename.  HL2SB used to skip these entirely,
 				// so a flat SWEP did nothing at all and said nothing about it.
 				Q_snprintf( filename, sizeof( filename ), "%s/%s", scriptRoot, fn );
-				luasrc_LoadOneWeapon( filename, className );
+				LuaScriptFile source;
+				if ( source.Open( filename ) )
+					luasrc_LoadOneWeapon( filename, className, source );
 			}
 		}
 
@@ -4740,7 +4794,6 @@ void luasrc_LoadEffects (const char *path)
 	luasrc_ClassScriptRoot( path, "effects", scriptRoot, sizeof( scriptRoot ) );
 	char root[ MAX_PATH ] = { 0 };
 	char filename[ MAX_PATH ] = { 0 };
-	char fullpath[ MAX_PATH ] = { 0 };
 	char className[ 255 ] = { 0 };
 
 	Q_snprintf( root, sizeof( root ), "%s/*", scriptRoot );
@@ -4755,7 +4808,8 @@ void luasrc_LoadEffects (const char *path)
 		// bomb killed everything around it -- explosion with no visual).  A
 		// directory becomes an effect named after the folder, loaded from
 		// <dir>/init.lua, exactly like GMod.
-		char szDirFile[ MAX_PATH ] = { 0 };
+		LuaScriptFile source;
+		const char *fullpath = source.path;
 		if ( fn[0] != '.' && g_pFullFileSystem->FindIsDirectory( fh ) )
 		{
 			// A directory IS the effect name (GMod's wiki layout
@@ -4763,16 +4817,9 @@ void luasrc_LoadEffects (const char *path)
 			// luasrc_IsFlatLuaFile must NOT gate this branch (the first version
 			// did, directories were still skipped, and nuke_effect_ground stayed
 			// unregistered).  Only requirements: not hidden, and init.lua exists.
-			bool bIsDirEffect = false;
-			Q_snprintf( szDirFile, sizeof( szDirFile ), "%s/%s/init.lua", scriptRoot, fn );
-			if ( filesystem->FileExists( szDirFile, "MOD" ) )
-				bIsDirEffect = true;
-
-			if ( bIsDirEffect )
+			Q_snprintf( filename, sizeof( filename ), "%s/%s/init.lua", scriptRoot, fn );
+			if ( source.Open( filename ) )
 			{
-				Q_snprintf( filename, sizeof( filename ), "%s", szDirFile );
-				filesystem->RelativePathToFullPath( filename, "MOD", fullpath, sizeof( fullpath ) );
-
 				if ( luasrc_PathInDisabledAddon( fullpath ) )
 				{
 					if ( hl2sb_dev_msgs.GetBool() )
@@ -4789,7 +4836,7 @@ void luasrc_LoadEffects (const char *path)
 					lua_setfield( L, -2, "__folder" );
 					lua_setglobal( L, "EFFECT" );
 
-					const int result = luasrc_dofile( L, fullpath );
+					const int result = HL2SB_LoadLuaFile( L, filename, LUA_FILE_EXECUTE, &source );
 					if ( result == 0 )
 					{
 						lua_getglobal( L, "effects" );
@@ -4829,14 +4876,13 @@ void luasrc_LoadEffects (const char *path)
 		     && luasrc_IsFlatLuaFile( fn, className, sizeof( className ) ) )
 		{
 			Q_snprintf( filename, sizeof( filename ), "%s/%s", scriptRoot, fn );
-			if ( filesystem->FileExists( filename, "MOD" ) )
+			if ( source.Open( filename ) )
 			{
-				filesystem->RelativePathToFullPath( filename, "MOD", fullpath, sizeof( fullpath ) );
-
 				if ( luasrc_PathInDisabledAddon( fullpath ) )
 				{
 					if ( hl2sb_dev_msgs.GetBool() )
 					luasrc_LuaInfoMsgF( "[Lua] effect '%s' <- %s: addon is DISABLED - skipped\n", className, fullpath );
+					fn = g_pFullFileSystem->FindNext( fh );
 					continue;
 				}
 
@@ -4849,7 +4895,7 @@ void luasrc_LoadEffects (const char *path)
 				lua_setfield( L, -2, "__folder" );
 				lua_setglobal( L, "EFFECT" );
 
-				if ( luasrc_dofile( L, fullpath ) == 0 )
+				if ( HL2SB_LoadLuaFile( L, filename, LUA_FILE_EXECUTE, &source ) == 0 )
 				{
 					// effects.Register(EFFECT, name) -- GMod's own library.
 					lua_getglobal( L, "effects" );
@@ -4950,16 +4996,15 @@ bool luasrc_LoadGamemode (const char *gamemode) {
   lua_setfield( L, -2, "FolderName" );
   lua_setglobal(L, "GM");
   char filename[MAX_PATH];
-  char fullpath[MAX_PATH];
+  LuaScriptFile source;
 #ifdef CLIENT_DLL
   Q_snprintf( filename, sizeof( filename ), "%s/gamemode/cl_init.lua", gamemodepath );
 #else
   Q_snprintf( filename, sizeof( filename ), "%s/gamemode/init.lua", gamemodepath );
 #endif
-  if ( filesystem->FileExists( filename, "MOD" ) )
+  if ( source.Open( filename ) )
   {
-    filesystem->RelativePathToFullPath( filename, "MOD", fullpath, sizeof( fullpath ) );
-	if (luasrc_dofile(L, fullpath) == 0) {
+	if ( HL2SB_LoadLuaFile( L, filename, LUA_FILE_EXECUTE, &source ) == 0 ) {
 	  lua_getglobal(L, "gamemode");
 	  lua_getfield(L, -1, "Register");
 	  lua_remove(L, -2);
