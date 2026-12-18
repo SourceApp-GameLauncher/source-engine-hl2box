@@ -33,6 +33,25 @@
 #include <string>
 #include <vector>
 #include <set>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <winioctl.h>
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "hl2sb_gma.h"
 
@@ -40,6 +59,163 @@
 extern ConVar hl2sb_dev_msgs;
 
 #include "tier0/memdbgon.h"
+
+#ifdef _WIN32
+static std::wstring Utf8ToWideGma( const char *text )
+{
+	if ( !text || !text[0] )
+		return std::wstring();
+	const int len = MultiByteToWideChar( CP_UTF8, 0, text, -1, NULL, 0 );
+	if ( len <= 1 )
+		return std::wstring();
+	std::wstring out( static_cast<size_t>( len ), L'\0' );
+	MultiByteToWideChar( CP_UTF8, 0, text, -1, &out[0], len );
+	out.resize( static_cast<size_t>( len - 1 ) );
+	return out;
+}
+
+static std::string WideToUtf8Gma( const wchar_t *text, int charCount = -1 )
+{
+	if ( !text || ( charCount == 0 ) || ( charCount < 0 && !text[0] ) )
+		return std::string();
+	const int len = WideCharToMultiByte( CP_UTF8, 0, text, charCount, NULL, 0, NULL, NULL );
+	if ( len <= 0 )
+		return std::string();
+	std::string out( static_cast<size_t>( len ), '\0' );
+	WideCharToMultiByte( CP_UTF8, 0, text, charCount, &out[0], len, NULL, NULL );
+	if ( charCount < 0 && !out.empty() && out.back() == '\0' )
+		out.pop_back();
+	return out;
+}
+
+struct HL2SBReparseReadHeader
+{
+	DWORD ReparseTag;
+	WORD ReparseDataLength;
+	WORD Reserved;
+	WORD SubstituteNameOffset;
+	WORD SubstituteNameLength;
+	WORD PrintNameOffset;
+	WORD PrintNameLength;
+};
+#else
+static std::string CleanSymlinkQueryPath( const char *path )
+{
+	std::string out = path ? path : "";
+	while ( out.size() > 1 && ( out.back() == '/' || out.back() == '\\' ) )
+		out.pop_back();
+	return out;
+}
+#endif
+
+bool HL2SB_IsPathSymlink( const char *path )
+{
+	if ( !path || !path[0] )
+		return false;
+#ifdef _WIN32
+	const std::wstring wpath = Utf8ToWideGma( path );
+	const DWORD attr = wpath.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW( wpath.c_str() );
+	return attr != INVALID_FILE_ATTRIBUTES && ( attr & FILE_ATTRIBUTE_REPARSE_POINT ) != 0;
+#else
+	const std::string clean = CleanSymlinkQueryPath( path );
+	struct stat lst;
+	return !clean.empty() && lstat( clean.c_str(), &lst ) == 0 && S_ISLNK( lst.st_mode );
+#endif
+}
+
+bool HL2SB_IsBrokenSymlink( const char *path )
+{
+	if ( !path || !path[0] )
+		return false;
+#ifdef _WIN32
+	const std::wstring wpath = Utf8ToWideGma( path );
+	if ( wpath.empty() )
+		return false;
+	const DWORD attr = GetFileAttributesW( wpath.c_str() );
+	if ( attr == INVALID_FILE_ATTRIBUTES || !( attr & FILE_ATTRIBUTE_REPARSE_POINT ) )
+		return false;
+	HANDLE hTarget = CreateFileW( wpath.c_str(), 0,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+		OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL );
+	if ( hTarget == INVALID_HANDLE_VALUE )
+		return true;
+	CloseHandle( hTarget );
+	return false;
+#else
+	const std::string clean = CleanSymlinkQueryPath( path );
+	struct stat lst;
+	if ( clean.empty() || lstat( clean.c_str(), &lst ) != 0 || !S_ISLNK( lst.st_mode ) )
+		return false;
+	struct stat st;
+	return stat( clean.c_str(), &st ) != 0;
+#endif
+}
+
+std::string HL2SB_GetSymlinkTarget( const char *path )
+{
+	if ( !path || !path[0] )
+		return std::string();
+#ifdef _WIN32
+	const std::wstring wpath = Utf8ToWideGma( path );
+	if ( wpath.empty() )
+		return std::string();
+	HANDLE hLink = CreateFileW( wpath.c_str(), 0,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+		OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL );
+	if ( hLink == INVALID_HANDLE_VALUE )
+		return std::string();
+
+	std::vector<BYTE> buf( 16384, 0 );
+	DWORD returned = 0;
+	const BOOL ok = DeviceIoControl( hLink, FSCTL_GET_REPARSE_POINT, NULL, 0,
+		&buf[0], static_cast<DWORD>( buf.size() ), &returned, NULL );
+	CloseHandle( hLink );
+	if ( !ok || returned < sizeof( HL2SBReparseReadHeader ) )
+		return std::string();
+
+	const HL2SBReparseReadHeader *hdr = reinterpret_cast<const HL2SBReparseReadHeader *>( &buf[0] );
+	size_t pathBufferOffset = 0;
+	if ( hdr->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT )
+		pathBufferOffset = sizeof( HL2SBReparseReadHeader );
+	else if ( hdr->ReparseTag == IO_REPARSE_TAG_SYMLINK )
+		pathBufferOffset = sizeof( HL2SBReparseReadHeader ) + sizeof( ULONG );
+	else
+		return std::string();
+
+	const BYTE *pathBytes = &buf[0] + pathBufferOffset;
+	const size_t availBytes = returned > pathBufferOffset ? ( returned - pathBufferOffset ) : 0;
+	WORD nameOffset = hdr->PrintNameOffset;
+	WORD nameLength = hdr->PrintNameLength;
+	if ( nameLength == 0 || static_cast<size_t>( nameOffset ) + nameLength > availBytes )
+	{
+		nameOffset = hdr->SubstituteNameOffset;
+		nameLength = hdr->SubstituteNameLength;
+	}
+	if ( nameLength == 0 || static_cast<size_t>( nameOffset ) + nameLength > availBytes )
+		return std::string();
+
+	const wchar_t *wtarget = reinterpret_cast<const wchar_t *>( pathBytes + nameOffset );
+	int wchars = static_cast<int>( nameLength / sizeof( wchar_t ) );
+	if ( wchars > 4 && wcsncmp( wtarget, L"\\??\\", 4 ) == 0 )
+	{
+		wtarget += 4;
+		wchars -= 4;
+	}
+	std::string utf8 = WideToUtf8Gma( wtarget, wchars );
+	std::replace( utf8.begin(), utf8.end(), '\\', '/' );
+	return utf8;
+#else
+	const std::string clean = CleanSymlinkQueryPath( path );
+	if ( clean.empty() )
+		return std::string();
+	char buf[MAX_PATH * 2];
+	const ssize_t len = readlink( clean.c_str(), buf, sizeof( buf ) - 1 );
+	if ( len <= 0 )
+		return std::string();
+	buf[len] = '\0';
+	return std::string( buf );
+#endif
+}
 
 bool HL2SB_IsWorkshopAddonId( const char *name )
 {
@@ -155,6 +331,28 @@ static std::string WorkshopIdForPath( const std::string &path, const std::string
 	if ( id.empty() )
 		id = WorkshopIdUnderRoot( path, prefix + "cache/workshop", false );
 	return id;
+}
+
+// Resolve the pack selected by the filesystem, not another addon with the same Lua path.
+bool HL2SB_WorkshopScriptSource( const char *path, char *title, size_t titleSize, char *id, size_t idSize )
+{
+	std::string archive( path );
+	std::replace( archive.begin(), archive.end(), '\\', '/' );
+	const char *ext = V_stristr( archive.c_str(), ".gma/" );
+	if ( !ext )
+		return false;
+	archive.resize( ext - archive.c_str() + 4 );
+	const std::string gameDirectory = CurrentGameDirectory();
+	size_t fileStart;
+	const std::string wsid = WorkshopIdForPath( archive, gameDirectory, LocalWorkshopRoots( gameDirectory ), fileStart );
+	if ( wsid.empty() || wsid.size() >= idSize )
+		return false;
+
+	HL2SBLocalGMAMetadata metadata;
+	HL2SB_ReadLocalGMAMetadata( archive.c_str(), metadata );
+	V_strncpy( title, metadata.title.empty() ? wsid.c_str() : metadata.title.c_str(), titleSize );
+	V_strncpy( id, wsid.c_str(), idSize );
+	return true;
 }
 
 // Use the same paths and item IDs as mounting, including for files inside packs.
@@ -408,7 +606,15 @@ static bool ExtractLegacyWorkshopBin( const char *pszSource, const char *pszDest
 	}
 
 	// Another realm may have produced the same archive in the meantime.
-	if ( rename( szTemporary, pszDestination ) != 0 )
+#ifdef _WIN32
+	const std::wstring wTmp = Utf8ToWideGma( szTemporary );
+	const std::wstring wDst = Utf8ToWideGma( pszDestination );
+	const bool moved = !wTmp.empty() && !wDst.empty() &&
+		MoveFileExW( wTmp.c_str(), wDst.c_str(), MOVEFILE_REPLACE_EXISTING ) != 0;
+#else
+	const bool moved = rename( szTemporary, pszDestination ) == 0;
+#endif
+	if ( !moved )
 	{
 		const bool bAlreadyThere = IsExtractedWorkshopArchive( pszDestination, nUncompressedSize );
 		filesystem->RemoveFile( szTemporary );
@@ -462,6 +668,11 @@ static bool EnsureWorkshopArchive( const char *pszSource, const char *pszDestina
 	}
 
 	return true;
+}
+
+bool HL2SB_ExtractLegacyWorkshopBin( const char *pszSource, const char *pszDestination )
+{
+	return EnsureWorkshopArchive( pszSource, pszDestination );
 }
 
 static void CollectLegacyWorkshopBins( const char *directory, const char *pszAddonId, CUtlVector< CUtlString > &archives )
@@ -564,6 +775,9 @@ static std::vector<std::string> FindWorkshopIds( const std::string &directory, c
 	if ( directory.empty() || pattern.size() >= MAX_PATH )
 		return ids;
 
+	const std::string absDir = V_IsAbsolutePath( directory.c_str() ) ? directory :
+		( CurrentGameDirectory().empty() ? directory : ( CurrentGameDirectory() + "/" + directory ) );
+
 	FileFindHandle_t find = FILESYSTEM_INVALID_FIND_HANDLE;
 	for ( const char *name = filesystem->FindFirstEx( pattern.c_str(), pathId, &find ); name;
 		name = filesystem->FindNext( find ) )
@@ -571,7 +785,17 @@ static std::vector<std::string> FindWorkshopIds( const std::string &directory, c
 		if ( filesystem->FindIsDirectory( find ) )
 		{
 			if ( HL2SB_IsWorkshopAddonId( name ) )
+			{
+				const std::string fullItemDir = absDir + "/" + name;
+				if ( HL2SB_IsBrokenSymlink( fullItemDir.c_str() ) )
+				{
+					if ( hl2sb_dev_msgs.GetBool() )
+						Warning( "[HL2SB] workshop: '%s' is a broken symlink/junction (target missing) - skipping\n",
+							fullItemDir.c_str() );
+					continue;
+				}
 				ids.push_back( name );
+			}
 		}
 		else if ( includeFlatArchives )
 		{
@@ -626,7 +850,7 @@ void HL2SB_UnmountWorkshopAddon( const char *name )
 	}
 }
 
-void HL2SB_MountGMAAddons()
+void HL2SB_MountGMAAddons( bool bReportWorkshop )
 {
 	if ( !filesystem )
 		return;
@@ -634,7 +858,9 @@ void HL2SB_MountGMAAddons()
 	CUtlVector< CUtlString > archives;
 	if ( !CommandLine()->HasParm( "-noaddons" ) )
 		CollectGmas( "addons", archives, true );
-	if ( CommandLine()->FindParm( "-noworkshop" ) == 0 )
+	std::set<std::string> workshopIds;
+	const bool bWorkshop = !CommandLine()->HasParm( "-noworkshop" );
+	if ( bWorkshop )
 	{
 		std::set<std::string> selectedIds;
 		for ( int i = 0; i < archives.Count(); ++i )
@@ -658,6 +884,9 @@ void HL2SB_MountGMAAddons()
 		{
 			for ( const std::string &id : FindWorkshopIds( root.absolute, NULL, true ) )
 			{
+				// Count subscriptions before filtering disabled items or duplicate roots.
+				if ( bReportWorkshop )
+					workshopIds.insert( id );
 				if ( selectedIds.count( id ) || HL2SB_IsWorkshopAddonDisabled( id.c_str() ) )
 					continue;
 				const int previousCount = archives.Count();
@@ -698,12 +927,18 @@ void HL2SB_MountGMAAddons()
 		filesystem->AddSearchPath( szArchiveRelative, "GAME", PATH_ADD_TO_TAIL );
 	}
 
+	// Verify actual GAME mounts. Multiple packs for the same item count once.
+	const int nWorkshopTotal = (int)workshopIds.size();
 	// engine.GetAddons exposes these IDs as titles for stock file.Find calls.
 	for ( const MountedWorkshopArchive &archive : GetMountedWorkshopArchives() )
 	{
+		workshopIds.erase( archive.id );
 		filesystem->MarkPathIDByRequestOnly( archive.id.c_str(), true );
 		filesystem->AddSearchPath( archive.path.c_str(), archive.id.c_str(), PATH_ADD_TO_TAIL );
 	}
+
+	if ( bReportWorkshop && bWorkshop )
+		Msg( "Mounted %i of %i workshop addons!\n", nWorkshopTotal - (int)workshopIds.size(), nWorkshopTotal );
 
 	if ( hl2sb_dev_msgs.GetBool() )
 	Msg( "[HL2SB] GMA: total %d archive(s), %.1f MB\n",
@@ -996,6 +1231,42 @@ static bool ReadLegacyGMAMetadata( FileHandle_t file, unsigned int archiveSize, 
 		ParseGMAMetadata( reinterpret_cast<const char *>( output.data() ), produced, metadata );
 }
 
+bool HL2SB_IsValidGMAArchive( const char *absolutePath )
+{
+	if ( !filesystem || !absolutePath || !absolutePath[0] )
+		return false;
+
+	FileHandle_t file = filesystem->Open( absolutePath, "rb" );
+	if ( file == FILESYSTEM_INVALID_HANDLE )
+		return false;
+
+	const unsigned int archiveSize = filesystem->Size( file );
+	unsigned char header[5] = {};
+	const int bytes = filesystem->Read( header, sizeof( header ), file );
+	filesystem->Close( file );
+	return archiveSize >= 22 && IsPlainGMAHeader( header, bytes );
+}
+
+bool HL2SB_IsValidLegacyBinArchive( const char *absolutePath )
+{
+	if ( !filesystem || !absolutePath || !absolutePath[0] )
+		return false;
+
+	FileHandle_t file = filesystem->Open( absolutePath, "rb" );
+	if ( file == FILESYSTEM_INVALID_HANDLE )
+		return false;
+
+	const unsigned int archiveSize = filesystem->Size( file );
+	unsigned char header[kLegacyBinHeaderSize] = {};
+	const int bytes = filesystem->Read( header, sizeof( header ), file );
+	filesystem->Close( file );
+
+	unsigned char properties[5] = { 0, 0, 0, 0, 0 };
+	uint64 nUncompressedSize = 0;
+	return archiveSize > kLegacyBinHeaderSize &&
+		ParseLegacyBinHeader( header, bytes, properties, &nUncompressedSize );
+}
+
 bool HL2SB_ReadLocalGMAMetadata( const char *absolutePath, HL2SBLocalGMAMetadata &metadata )
 {
 	metadata = HL2SBLocalGMAMetadata();
@@ -1006,7 +1277,22 @@ bool HL2SB_ReadLocalGMAMetadata( const char *absolutePath, HL2SBLocalGMAMetadata
 	if ( file == FILESYSTEM_INVALID_HANDLE )
 		return false;
 
-	const bool result = ReadGMAMetadata( file, filesystem->Size( file ), metadata );
+	const unsigned int archiveSize = filesystem->Size( file );
+	bool result = false;
+	unsigned char header[kLegacyBinHeaderSize];
+	const int bytes = filesystem->Read( header, sizeof( header ), file );
+	if ( archiveSize >= 22 && IsPlainGMAHeader( header, bytes ) )
+	{
+		filesystem->Seek( file, 0, FILESYSTEM_SEEK_HEAD );
+		result = ReadGMAMetadata( file, archiveSize, metadata );
+	}
+	else if ( IsLegacyBinName( absolutePath ) )
+	{
+		unsigned char properties[5] = { 0, 0, 0, 0, 0 };
+		uint64 nUncompressedSize = 0;
+		if ( ParseLegacyBinHeader( header, bytes, properties, &nUncompressedSize ) )
+			result = ReadLegacyGMAMetadata( file, archiveSize, static_cast<unsigned int>( nUncompressedSize ), properties, metadata );
+	}
 	filesystem->Close( file );
 	return result;
 }
@@ -1097,6 +1383,23 @@ static bool ReadWorkshopItem( const WorkshopContentRoot &root, const std::string
 		return true;
 	const std::string flatArchive = FindFlatWorkshopArchive( root.absolute, id );
 	return !flatArchive.empty() && ReadWorkshopArchive( flatArchive, fileStart, item, cacheArchive );
+}
+
+bool HL2SB_ReadWorkshopMetadata( const char *gameDirectory, const char *id, HL2SBLocalGMAMetadata &metadata )
+{
+	if ( !filesystem || !HL2SB_IsWorkshopAddonId( id ) )
+		return false;
+	const std::string directory = NormalizeGameDirectory( gameDirectory );
+	for ( const WorkshopContentRoot &root : LocalWorkshopRoots( directory ) )
+	{
+		LocalWorkshopItem item = {};
+		if ( ReadWorkshopItem( root, id, &item, WorkshopCacheArchivePath( directory, id ) ) )
+		{
+			metadata = item.metadata;
+			return true;
+		}
+	}
+	return false;
 }
 
 bool HL2SB_HasLocalWorkshopContent( const char *gameDirectory, const char *id )

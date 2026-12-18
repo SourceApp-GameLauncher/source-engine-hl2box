@@ -692,6 +692,9 @@ public:
 	void				TaskMovementComplete( void );
 	inline int			TaskIsComplete( void ) 						{ return (GetTaskStatus() == TASKSTATUS_COMPLETE); }
 
+	void				SetTaskStatus( TaskStatus_e status )	{ m_ScheduleState.fTaskStatus = status; }
+	TaskStatus_e		GetTaskStatus() const					{ return m_ScheduleState.fTaskStatus; }
+
 	virtual const char *TaskName(int taskID);
 
 	float				GetTimeTaskStarted() const					{ return m_ScheduleState.timeCurTaskStarted; }
@@ -751,8 +754,6 @@ private:
 	int					SelectInteractionSchedule();
 
 	void				OnStartTask( void ) 					{ SetTaskStatus( TASKSTATUS_RUN_MOVE_AND_TASK ); }
-	void 				SetTaskStatus( TaskStatus_e status )	{ m_ScheduleState.fTaskStatus = status; 	}
-	TaskStatus_e 		GetTaskStatus() const					{ return m_ScheduleState.fTaskStatus; 	}
 
 	void				DiscardScheduleState();
 
@@ -930,6 +931,8 @@ public:
 	virtual void		SetActivity( Activity NewActivity );
 	Activity			GetIdealActivity( void ) { return m_IdealActivity; }
 	void				SetIdealActivity( Activity NewActivity );
+	int					GetIdealSequence( void ) const { return m_nIdealSequence; }
+	void				SetIdealSequence( int iSequence ) { m_nIdealSequence = iSequence; }
 	void				ResetIdealActivity( Activity newIdealActivity );
 	void				StartRangeAttack1Activity();
 	void				SetSequenceByName( const char *szSequence );
@@ -974,6 +977,8 @@ public:
 	const CAI_Senses *	GetSenses() const	{ return m_pSenses; }
 	
 	void				SetDistLook( float flDistLook );
+	float				GetViewConeDot() const { return m_flFieldOfView; }
+	void				SetViewConeDot( float flDot ) { m_flFieldOfView = flDot; }
 
 	virtual bool		QueryHearSound( CSound *pSound );
 	virtual bool		QuerySeeEntity( CBaseEntity *pEntity, bool bOnlyHateOrFearIfNPC = false );

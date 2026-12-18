@@ -10,6 +10,9 @@
 
 #include "cbase.h"
 #include "clientmode_shared.h"
+#ifdef HL2SB
+#include "hl1/hl1_basecombatweapon_shared.h"
+#endif
 #include "iinput.h"
 #include "view_shared.h"
 #include "iviewrender.h"
@@ -59,6 +62,7 @@ extern ConVar replay_rendersetting_renderglow;
 #include "luamanager.h"
 #include "lbaseentity_shared.h"
 #include "lbaseplayer_shared.h"
+#include "lbasecombatweapon_shared.h"
 
 #if defined USES_ECON_ITEMS
 #include "econ_item_view.h"
@@ -691,10 +695,16 @@ bool ClientModeShared::OverrideViewAngles( void )
 bool ClientModeShared::ShouldDrawViewModel()
 {
 #ifdef LUA_SDK
-	BEGIN_LUA_CALL_HOOK( "ShouldDrawViewModel" );
-	END_LUA_CALL_HOOK( 0, 1 );
-
-	RETURN_LUA_BOOLEAN();
+	C_BaseCombatWeapon *pWeapon = GetActiveWeapon();
+	if ( L && pWeapon && pWeapon->IsScripted() )
+	{
+		const int top = lua_gettop( L );
+		BEGIN_LUA_CALL_WEAPON_HOOK( "ShouldDrawViewModel", pWeapon );
+		END_LUA_CALL_WEAPON_HOOK( 0, 1 );
+		const bool bDraw = lua_gettop( L ) <= top || !lua_isboolean( L, -1 ) || lua_toboolean( L, -1 );
+		lua_settop( L, top );
+		return bDraw;
+	}
 #endif
 
 	return true;
@@ -741,19 +751,40 @@ bool ClientModeShared::ShouldDrawCrosshair( void )
 	return true;
 }
 
-//-----------------------------------------------------------------------------
-// Purpose: Don't draw the current view entity if we are using the fake viewmodel instead
-//-----------------------------------------------------------------------------
-bool ClientModeShared::ShouldDrawLocalPlayer( C_BasePlayer *pPlayer )
+static bool s_bDrawLocalPlayerCached;
+static bool s_bDrawLocalPlayer;
+
+void HL2SB_ResetDrawLocalPlayerCache()
+{
+	s_bDrawLocalPlayerCached = false;
+}
+
+bool HL2SB_LuaShouldDrawLocalPlayer( C_BasePlayer *pPlayer )
 {
 #ifdef LUA_SDK
-	BEGIN_LUA_CALL_HOOK( "ShouldDrawLocalPlayer" );
+	if ( !ThreadInMainThread() || !L )
+		return false;
+	if ( s_bDrawLocalPlayerCached )
+		return s_bDrawLocalPlayer;
+
+	// The hook can query Player:ShouldDrawLocalPlayer itself. Publish the
+	// default before calling Lua so recursive queries see the same view.
+	s_bDrawLocalPlayerCached = true;
+	s_bDrawLocalPlayer = false;
+	extern bool HL2SB_PushNativeGamemodeHook( lua_State *, const char * );
+	if ( HL2SB_PushNativeGamemodeHook( L, "ShouldDrawLocalPlayer" ) )
+	{
 		lua_pushplayer( L, pPlayer );
-	END_LUA_CALL_HOOK( 1, 1 );
-
-	RETURN_LUA_BOOLEAN();
+		luasrc_pcall_named( L, 3, 1, 0, "GM", "ShouldDrawLocalPlayer" );
+		s_bDrawLocalPlayer = lua_toboolean( L, -1 ) != 0;
+		lua_pop( L, 1 );
+	}
 #endif
+	return s_bDrawLocalPlayer;
+}
 
+bool ClientModeShared::ShouldDrawLocalPlayer( C_BasePlayer *pPlayer )
+{
 	if ( ( pPlayer->index == render->GetViewEntity() ) && !C_BasePlayer::ShouldDrawLocalPlayer() )
 		return false;
 
@@ -932,19 +963,10 @@ void ClientModeShared::Update()
 		END_LUA_CALL_HOOK( 0, 0 );
 	}
 
-	// HL2SB (2026-09-25): the engine timer library (game/shared/lua/ltimer.cpp)
-	// pumps here.  It used to hang off CScriptedHudViewport::Paint, which only
-	// runs when a scripted HUD viewport control exists - client timers stalled
-	// on any client UI without one.  Not gated on IsInGame on purpose:
-	// connected-but-paused still ticks, like GMod.
-	// (The client->server net transport no longer needs a per-frame pump: the
-	// rewrite sends each message to the engine immediately.)
 	if ( L != NULL )
 	{
 		extern void HL2SB_CleanupTick();
 		HL2SB_CleanupTick();
-		LUA_API void HL2SB_TimerTick( void );
-		HL2SB_TimerTick();
 	}
 #endif
 }
@@ -1358,6 +1380,11 @@ float ClientModeShared::GetViewModelFOV( void )
 			extern float HL2SB_ScriptedViewModelFOV( CBaseCombatWeapon *pWeapon, float flDefault );
 			return HL2SB_ScriptedViewModelFOV( pWep, v_viewmodel_fov.GetFloat() );
 		}
+#ifdef HL2SB
+		// Native HL:S viewmodels use a fixed FOV before the usual zoom offset.
+		if ( dynamic_cast<C_BaseHL1CombatWeapon *>( pWep ) != NULL )
+			return 90.0f;
+#endif
 	}
 	return v_viewmodel_fov.GetFloat();
 }

@@ -16,9 +16,219 @@
 #include "ltakedamageinfo.h"
 #include "mathlib/lvector.h"
 #include "items.h"
+#include "entityoutput.h"
+#include "physics_bone_follower.h"
+#include "physics_prop_ragdoll.h"
+#include "lvphysics_interface.h"
+#include "vcollide.h"
+#include "tier1/KeyValues.h"
 
 // memdbgon must be the last include file in a .cpp file!!!
 #include "tier0/memdbgon.h"
+
+static int OPGM_RemoveInternalConstraint(lua_State *L) {
+  ragdoll_t *ragdoll = Ragdoll_GetRagdoll(luaL_checkentity(L, 1));
+  if (!ragdoll)
+    return 0;
+
+  const int bone = luaL_optint(L, 2, -1);
+  for (int i = 0; i < ragdoll->listCount; ++i) {
+    IPhysicsConstraint *&constraint = ragdoll->list[i].pConstraint;
+    if (constraint && (bone < 0 || bone == i)) {
+      physenv->DestroyConstraint(constraint);
+      constraint = NULL;
+      ragdoll->allowStretch = true;
+    }
+  }
+  return 0;
+}
+
+static int OPGM_EnableConstraints( lua_State *L ) {
+  ragdoll_t *pRagdoll = Ragdoll_GetRagdoll( luaL_checkentity( L, 1 ) );
+  if ( !pRagdoll || !physenv )
+    return 0;
+
+  const bool bEnable = lua_toboolean( L, 2 ) != 0;
+  for ( int i = 0; i < pRagdoll->listCount; ++i ) {
+    IPhysicsConstraint *&pConstraint = pRagdoll->list[i].pConstraint;
+    if ( !pConstraint )
+      continue;
+    if ( bEnable ) {
+      pConstraint->Activate();
+    } else {
+      pConstraint->Deactivate();
+      constraint_breakableparams_t params;
+      params.Defaults();
+      if ( pConstraint->GetConstraintParams( &params ) && params.isActive ) {
+        physenv->DestroyConstraint( pConstraint );
+        pConstraint = NULL;
+        pRagdoll->allowStretch = true;
+      }
+    }
+  }
+  return 0;
+}
+
+extern bool GetConstraintAttachments( CBaseEntity *, CBaseEntity *[2], IPhysicsObject *[2] );
+
+static int OPGM_GetConstrainedObjects( lua_State *L, bool bPhysics ) {
+  CBaseEntity *pAttached[2];
+  IPhysicsObject *pPhysics[2];
+  if ( !GetConstraintAttachments( luaL_checkentity( L, 1 ), pAttached, pPhysics ) )
+    return 0;
+
+  for ( int i = 0; i < 2; ++i ) {
+    if ( bPhysics && pPhysics[i] )
+      lua_pushphysicsobject( L, pPhysics[i] );
+    else if ( !bPhysics && pAttached[i] )
+      lua_pushentity( L, pAttached[i] );
+    else
+      lua_pushnil( L );
+  }
+  return 2;
+}
+
+static int OPGM_GetConstrainedEntities( lua_State *L ) {
+  return OPGM_GetConstrainedObjects( L, false );
+}
+
+static int OPGM_GetConstrainedPhysObjects( lua_State *L ) {
+  return OPGM_GetConstrainedObjects( L, true );
+}
+
+extern bool OPGM_IsEntityLagCompensated( CBaseEntity *pEntity );
+extern void OPGM_SetEntityLagCompensated( CBaseEntity *pEntity, bool bEnabled );
+
+static int OPGM_EntityIsLagCompensated( lua_State *L ) {
+  lua_pushboolean( L, OPGM_IsEntityLagCompensated( luaL_checkentity( L, 1 ) ) );
+  return 1;
+}
+
+static int OPGM_EntitySetLagCompensated( lua_State *L ) {
+  OPGM_SetEntityLagCompensated( luaL_checkentity( L, 1 ), lua_toboolean( L, 2 ) != 0 );
+  return 0;
+}
+
+extern void HL2SB_PushEntityInstanceTable( lua_State *L, CBaseEntity *pEntity );
+static char s_OPGMRagdollPoseBuilder;
+
+bool OPGM_InvokeRagdollPoseBuilder( CRagdollProp *pRagdoll ) {
+  if ( !L )
+    return false;
+  const int nStack = lua_gettop( L );
+  HL2SB_PushEntityInstanceTable( L, pRagdoll );
+  lua_pushlightuserdata( L, &s_OPGMRagdollPoseBuilder );
+  lua_rawget( L, -2 );
+  bool bCompleted = false;
+  if ( lua_isfunction( L, -1 ) ) {
+    lua_pushentity( L, pRagdoll );
+    bCompleted = luasrc_pcall_named( L, 1, 0, 0, "Entity", "SetRagdollBuildFunction" ) == 0;
+  }
+  lua_settop( L, nStack );
+  return bCompleted;
+}
+
+static int OPGM_SetRagdollBuildFunction( lua_State *L ) {
+  CRagdollProp *pRagdoll = dynamic_cast<CRagdollProp *>( luaL_checkentity( L, 1 ) );
+  if ( !pRagdoll )
+    return 0;
+  if ( !lua_isnoneornil( L, 2 ) )
+    luaL_checktype( L, 2, LUA_TFUNCTION );
+  const bool bEnable = lua_isfunction( L, 2 );
+  HL2SB_PushEntityInstanceTable( L, pRagdoll );
+  lua_pushlightuserdata( L, &s_OPGMRagdollPoseBuilder );
+  if ( bEnable )
+    lua_pushvalue( L, 2 );
+  else
+    lua_pushnil( L );
+  lua_rawset( L, -3 );
+  pRagdoll->OPGM_EnablePoseBuilder( bEnable );
+  return 0;
+}
+
+static int OPGM_RagdollPoseBoneIndex( lua_State *L ) {
+  const double index = luaL_checknumber( L, 2 );
+  if ( index < 0 || index >= RAGDOLL_MAX_ELEMENTS || !IsFinite( (float)index ) )
+    return -1;
+  return (int)index;
+}
+
+static int OPGM_SetRagdollPos( lua_State *L ) {
+  CRagdollProp *pRagdoll = dynamic_cast<CRagdollProp *>( luaL_checkentity( L, 1 ) );
+  if ( pRagdoll ) {
+    const int iBone = OPGM_RagdollPoseBoneIndex( L );
+    pRagdoll->OPGM_SetPosePosition( iBone, luaL_checkvector( L, 3 ) );
+  }
+  return 0;
+}
+
+static int OPGM_SetRagdollAng( lua_State *L ) {
+  CRagdollProp *pRagdoll = dynamic_cast<CRagdollProp *>( luaL_checkentity( L, 1 ) );
+  if ( pRagdoll ) {
+    const int iBone = OPGM_RagdollPoseBoneIndex( L );
+    pRagdoll->OPGM_SetPoseAngles( iBone, luaL_checkangle( L, 3 ) );
+  }
+  return 0;
+}
+
+static int OPGM_RagdollSolve( lua_State *L ) {
+  if ( CRagdollProp *pRagdoll = dynamic_cast<CRagdollProp *>( luaL_checkentity( L, 1 ) ) )
+    pRagdoll->OPGM_SolvePose();
+  return 0;
+}
+
+static int OPGM_RagdollUpdatePhysics( lua_State *L ) {
+  if ( CRagdollProp *pRagdoll = dynamic_cast<CRagdollProp *>( luaL_checkentity( L, 1 ) ) )
+    pRagdoll->OPGM_RequestPoseUpdate();
+  return 0;
+}
+
+static int OPGM_RagdollStopControlling( lua_State *L ) {
+  if ( CRagdollProp *pRagdoll = dynamic_cast<CRagdollProp *>( luaL_checkentity( L, 1 ) ) )
+    pRagdoll->OPGM_StopPoseControl();
+  return 0;
+}
+
+static bool OPGM_MatchEntityOutput( const char *pPattern, const char *pName ) {
+  const char *pWildcard = NULL;
+  const char *pWildcardMatch = NULL;
+  while ( *pName ) {
+    if ( *pPattern == '*' ) {
+      pWildcard = ++pPattern;
+      pWildcardMatch = pName;
+    } else if ( *pPattern == '?' || ( *pPattern && !Q_strnicmp( pPattern, pName, 1 ) ) ) {
+      ++pPattern;
+      ++pName;
+    } else if ( pWildcard ) {
+      pPattern = pWildcard;
+      pName = ++pWildcardMatch;
+    } else {
+      return false;
+    }
+  }
+  while ( *pPattern == '*' )
+    ++pPattern;
+  return *pPattern == '\0';
+}
+
+static int OPGM_ClearAllOutputs( lua_State *L ) {
+  CBaseEntity *pEntity = luaL_checkentity( L, 1 );
+  const char *pPattern = luaL_optstring( L, 2, "" );
+  for ( datamap_t *pMap = pEntity->GetDataDescMap(); pMap; pMap = pMap->baseMap ) {
+    for ( int i = 0; i < pMap->dataNumFields; ++i ) {
+      const typedescription_t &field = pMap->dataDesc[i];
+      if ( field.fieldType != FIELD_CUSTOM || !( field.flags & FTYPEDESC_OUTPUT ) )
+        continue;
+      const char *pName = field.externalName ? field.externalName : field.fieldName;
+      if ( *pPattern && ( !pName || !OPGM_MatchEntityOutput( pPattern, pName ) ) )
+        continue;
+      CBaseEntityOutput *pOutput = reinterpret_cast<CBaseEntityOutput *>(
+        reinterpret_cast<char *>( pEntity ) + field.fieldOffset[TD_OFFSET_NORMAL] );
+      pOutput->DeleteAllElements();
+    }
+  }
+  return 0;
+}
 
 static int CBaseEntity_RecalcHasPlayerChildBit (lua_State *L) {
   luaL_checkentity(L, 1)->RecalcHasPlayerChildBit();
@@ -498,11 +708,6 @@ static int CBaseEntity_Team (lua_State *L) {
   return 1;
 }
 
-static int CBaseEntity_GetEnemy (lua_State *L) {
-  lua_pushentity(L, luaL_checkentity(L, 1)->GetEnemy());
-  return 1;
-}
-
 static int CBaseEntity_VelocityPunch (lua_State *L) {
   luaL_checkentity(L, 1)->VelocityPunch(luaL_checkvector(L, 2));
   return 0;
@@ -514,7 +719,13 @@ static int CBaseEntity_GetNextTarget (lua_State *L) {
 }
 
 static int CBaseEntity_Use (lua_State *L) {
-  luaL_checkentity(L, 1)->Use(luaL_checkentity(L, 2), luaL_checkentity(L, 3), (USE_TYPE)luaL_checkinteger(L, 4), luaL_checknumber(L, 5));
+  CBaseEntity *entity = luaL_checkentity(L, 1);
+  CBaseEntity *activator = luaL_checkentity(L, 2);
+  extern bool HL2SB_IsEntityUserdata(lua_State *, int);
+  CBaseEntity *caller = HL2SB_IsEntityUserdata(L, 3) ? lua_toentity(L, 3) : NULL;
+  const int type = luaL_optint(L, 4, USE_ON);
+  const float value = (float)luaL_optnumber(L, 5, 0);
+  entity->Use(activator, caller ? caller : activator, (USE_TYPE)clamp(type, (int)USE_OFF, (int)USE_TOGGLE), value);
   return 0;
 }
 
@@ -555,6 +766,20 @@ static int CBaseEntity_PhysicsTouchTriggers (lua_State *L) {
 
 static int CBaseEntity_SUB_DoNothing (lua_State *L) {
   luaL_checkentity(L, 1)->SUB_DoNothing();
+  return 0;
+}
+
+static int CBaseEntity_Dissolve (lua_State *L) {
+  CBaseEntity *entity = luaL_checkentity(L, 1);
+  CBaseAnimating *anim = entity->GetBaseAnimating();
+  if (!anim)
+    return 0;
+
+  const int type = clamp(luaL_optint(L, 2, 0), (int)ENTITY_DISSOLVE_NORMAL, (int)ENTITY_DISSOLVE_CORE);
+  const int magnitude = (int)(float)luaL_optnumber(L, 3, 0);
+  const Vector origin = lua_isnoneornil(L, 4) ? entity->GetAbsOrigin() : luaL_checkvector(L, 4);
+  const float delay = (float)luaL_optnumber(L, 5, 0);
+  anim->Dissolve(NULL, gpGlobals->curtime + delay, false, type, origin, magnitude);
   return 0;
 }
 
@@ -649,12 +874,15 @@ static int CBaseEntity_GetDamageType (lua_State *L) {
 }
 
 static int CBaseEntity_BodyTarget (lua_State *L) {
-  lua_pushvector(L, luaL_checkentity(L, 1)->BodyTarget(luaL_checkvector(L, 2), luaL_optboolean(L, 3, true)));
+  lua_pushvector(L, luaL_checkentity(L, 1)->BodyTarget(luaL_checkvector(L, 2), lua_toboolean(L, 3) != 0));
   return 1;
 }
 
 static int CBaseEntity_HeadTarget (lua_State *L) {
-  lua_pushvector(L, luaL_checkentity(L, 1)->HeadTarget(luaL_checkvector(L, 2)));
+  CBaseCombatCharacter *pCharacter = luaL_checkentity(L, 1)->MyCombatCharacterPointer();
+  if (pCharacter == NULL)
+    return 0;
+  lua_pushvector(L, pCharacter->HeadTarget(luaL_checkvector(L, 2)));
   return 1;
 }
 
@@ -677,6 +905,121 @@ static int CBaseEntity_GetVelocity (lua_State *L) {
 
 static int CBaseEntity_GetFriction (lua_State *L) {
   lua_pushnumber(L, luaL_checkentity(L, 1)->GetFriction());
+  return 1;
+}
+
+// The owning SENT embeds its manager in its save/restore data. Never
+// mutate the private followers of native NPCs such as the strider.
+static CBoneFollowerManager *LuaBoneFollowers (CBaseEntity *pEntity) {
+  datamap_t *pFollowerMap = NULL;
+  DataMapAccess((CBoneFollowerManager *)NULL, &pFollowerMap);
+  for (datamap_t *pMap = pEntity->GetDataDescMap(); pMap; pMap = pMap->baseMap) {
+    if (Q_strcmp(pMap->dataClassName, "CBaseScripted") &&
+        Q_strcmp(pMap->dataClassName, "CLuaNPC") &&
+        Q_strcmp(pMap->dataClassName, "CLuaNextBot"))
+      continue;
+    for (int i = 0; i < pMap->dataNumFields; ++i) {
+      const typedescription_t &field = pMap->dataDesc[i];
+      if (field.fieldType == FIELD_EMBEDDED && field.td == pFollowerMap && !(field.flags & FTYPEDESC_PTR))
+        return (CBoneFollowerManager *)((char *)pEntity + field.fieldOffset[TD_OFFSET_NORMAL]);
+    }
+  }
+  return NULL;
+}
+
+static int CBaseEntity_CreateBoneFollowers (lua_State *L) {
+  CBaseEntity *pEntity = luaL_checkentity(L, 1);
+  if (pEntity->IsMarkedForDeletion())
+    return 0;
+  CBoneFollowerManager *pManager = LuaBoneFollowers(pEntity);
+  CBaseAnimating *pAnim = pEntity->GetBaseAnimating();
+  if (!pManager || pManager->GetNumBoneFollowers() || !pAnim || !pAnim->GetModelPtr())
+    return 0;
+
+  if (!lua_isnoneornil(L, 2)) {
+    luaL_checktype(L, 2, LUA_TTABLE);
+    CUtlVector<const char *> bones;
+    lua_pushnil(L);
+    while (lua_next(L, 2)) {
+      if (lua_type(L, -1) == LUA_TSTRING)
+        bones.AddToTail(lua_tostring(L, -1));
+      lua_pop(L, 1);
+    }
+    if (bones.Count()) {
+      for (int i = 0; i < bones.Count(); ++i)
+        pManager->AddBoneFollower(pAnim, bones[i]);
+      return 0;
+    }
+  }
+
+  // With no whitelist use the same model metadata as prop_dynamic.
+  const model_t *pModel = pAnim->GetModel();
+  if (!pModel)
+    return 0;
+  const char *pszText = modelinfo->GetModelKeyValueText(pModel);
+  if (pszText && *pszText) {
+    KeyValues *pKeys = new KeyValues("");
+    if (pKeys->LoadFromBuffer(modelinfo->GetModelName(pModel), pszText)) {
+      KeyValues *pSection = pKeys->FindKey("bone_followers");
+      for (KeyValues *pBone = pSection ? pSection->GetFirstSubKey() : NULL; pBone; pBone = pBone->GetNextKey())
+        pManager->AddBoneFollower(pAnim, pBone->GetString());
+    }
+    pKeys->deleteThis();
+  }
+  if (!pManager->GetNumBoneFollowers()) {
+    vcollide_t *pCollide = modelinfo->GetVCollide(pAnim->GetModelIndex());
+    if (pCollide && pCollide->solidCount > 1 && pCollide->pKeyValues)
+      CreateBoneFollowersFromRagdoll(pAnim, pManager, pCollide);
+  }
+  return 0;
+}
+
+static int CBaseEntity_GetBoneFollowers (lua_State *L) {
+  CBaseEntity *pEntity = luaL_checkentity(L, 1);
+  CBoneFollowerManager *pManager = LuaBoneFollowers(pEntity);
+  if (!pManager)
+    return 0;
+  int nCount = pManager->GetNumBoneFollowers();
+  lua_createtable(L, nCount, 0);
+  for (int i = 0; i < nCount; ++i) {
+    physfollower_t *pBone = pManager->GetBoneFollower(i);
+    if (!pBone)
+      continue;
+    lua_createtable(L, 0, 2);
+    lua_pushinteger(L, pBone->boneIndex);
+    lua_setfield(L, -2, "bone");
+    CBaseEntity::PushLuaInstanceSafe(L, pBone->hFollower.Get());
+    lua_setfield(L, -2, "follower");
+    lua_rawseti(L, -2, i + 1);
+  }
+  return 1;
+}
+
+static int CBaseEntity_UpdateBoneFollowers (lua_State *L) {
+  CBaseEntity *pEntity = luaL_checkentity(L, 1);
+  CBoneFollowerManager *pManager = LuaBoneFollowers(pEntity);
+  CBaseAnimating *pAnim = pEntity->GetBaseAnimating();
+  if (pManager && pAnim && !pEntity->IsMarkedForDeletion())
+    pManager->UpdateBoneFollowers(pAnim);
+  return 0;
+}
+
+static int CBaseEntity_DestroyBoneFollowers (lua_State *L) {
+  CBoneFollowerManager *pManager = LuaBoneFollowers(luaL_checkentity(L, 1));
+  if (pManager)
+    pManager->DestroyBoneFollowers();
+  return 0;
+}
+
+static int CBaseEntity_Visible (lua_State *L) {
+  CBaseEntity *pEntity = luaL_checkentity(L, 1);
+  lua_pushboolean(L, pEntity->FVisible(luaL_checkentity(L, 2), MASK_BLOCKLOS));
+  return 1;
+}
+
+static int CBaseEntity_VisibleVec (lua_State *L) {
+  CBaseEntity *pEntity = luaL_checkentity(L, 1);
+  lua_pushboolean(L, pEntity->FVisible(luaL_checkvector(L, 2), MASK_BLOCKLOS));
   return 1;
 }
 
@@ -716,7 +1059,10 @@ static int CBaseEntity_ClearSolidFlags (lua_State *L) {
 }
 
 static int CBaseEntity_SetElasticity (lua_State *L) {
-  luaL_checkentity(L, 1)->SetElasticity(luaL_checknumber(L, 2));
+  CBaseEntity *pEntity = luaL_checkentity( L, 1 );
+  const float flElasticity = (float)luaL_checknumber( L, 2 );
+  if ( IsFinite( flElasticity ) )
+    pEntity->SetElasticity( flElasticity );
   return 0;
 }
 
@@ -1015,6 +1361,19 @@ void HL2SB_LuaSetupPlayerVisibility( CBasePlayer *pPlayer, CBaseEntity *pViewEnt
 
 
 static const luaL_Reg CBaseEntitymeta[] = {
+  {"RemoveInternalConstraint", OPGM_RemoveInternalConstraint},
+  {"EnableConstraints", OPGM_EnableConstraints},
+  {"ClearAllOutputs", OPGM_ClearAllOutputs},
+  {"GetConstrainedEntities", OPGM_GetConstrainedEntities},
+  {"GetConstrainedPhysObjects", OPGM_GetConstrainedPhysObjects},
+  {"IsLagCompensated", OPGM_EntityIsLagCompensated},
+  {"SetLagCompensated", OPGM_EntitySetLagCompensated},
+  {"SetRagdollBuildFunction", OPGM_SetRagdollBuildFunction},
+  {"SetRagdollPos", OPGM_SetRagdollPos},
+  {"SetRagdollAng", OPGM_SetRagdollAng},
+  {"RagdollSolve", OPGM_RagdollSolve},
+  {"RagdollUpdatePhysics", OPGM_RagdollUpdatePhysics},
+  {"RagdollStopControlling", OPGM_RagdollStopControlling},
   {"RecalcHasPlayerChildBit", CBaseEntity_RecalcHasPlayerChildBit},
   {"DoesHavePlayerChild", CBaseEntity_DoesHavePlayerChild},
   {"SetNavIgnore", CBaseEntity_SetNavIgnore},
@@ -1088,7 +1447,6 @@ static const luaL_Reg CBaseEntitymeta[] = {
   {"IsInAnyTeam", CBaseEntity_IsInAnyTeam},
   {"TeamID", CBaseEntity_TeamID},
   {"CanStandOn", CBaseEntity_CanStandOn},
-  {"GetEnemy", CBaseEntity_GetEnemy},
   {"Team", CBaseEntity_Team},
   {"VelocityPunch", CBaseEntity_VelocityPunch},
   {"GetNextTarget", CBaseEntity_GetNextTarget},
@@ -1101,6 +1459,7 @@ static const luaL_Reg CBaseEntitymeta[] = {
   {"EndBlocked", CBaseEntity_EndBlocked},
   {"PhysicsTouchTriggers", CBaseEntity_PhysicsTouchTriggers},
   {"SUB_DoNothing", CBaseEntity_SUB_DoNothing},
+  {"Dissolve", CBaseEntity_Dissolve},
   {"SUB_StartFadeOut", CBaseEntity_SUB_StartFadeOut},
   {"SUB_StartFadeOutInstant", CBaseEntity_SUB_StartFadeOutInstant},
   {"SUB_FadeOut", CBaseEntity_SUB_FadeOut},
@@ -1124,6 +1483,12 @@ static const luaL_Reg CBaseEntitymeta[] = {
   {"GetSmoothedVelocity", CBaseEntity_GetSmoothedVelocity},
   {"GetVelocity", CBaseEntity_GetVelocity},
   {"GetFriction", CBaseEntity_GetFriction},
+  {"CreateBoneFollowers", CBaseEntity_CreateBoneFollowers},
+  {"GetBoneFollowers", CBaseEntity_GetBoneFollowers},
+  {"UpdateBoneFollowers", CBaseEntity_UpdateBoneFollowers},
+  {"DestroyBoneFollowers", CBaseEntity_DestroyBoneFollowers},
+  {"Visible", CBaseEntity_Visible},
+  {"VisibleVec", CBaseEntity_VisibleVec},
   {"FVisible", CBaseEntity_FVisible},
   {"GetReceivedDamageScale", CBaseEntity_GetReceivedDamageScale},
   {"GetGroundVelocityToApply", CBaseEntity_GetGroundVelocityToApply},

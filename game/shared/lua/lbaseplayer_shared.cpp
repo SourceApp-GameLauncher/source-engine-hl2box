@@ -10,6 +10,7 @@
 #include "cbase.h"
 #include "convar.h"
 #include "in_buttons.h"
+#include "opgm_worldclick.h"
 #include <climits>
 // HL2SB: Player:SetAmmo resolves GMod's ammo-name string through the shared
 // ammo definition (same lookup lua_tofirebulletsinfo uses for bullet.AmmoType).
@@ -19,8 +20,6 @@
 #include "inetchannelinfo.h"
 // HL2SB: raw per-frame mouse deltas from CInput::MouseMove (in_mouse.cpp)
 void HL2SB_GetLastMouseDeltas( int &dx, int &dy );
-class CViewSetup;
-extern bool HL2SB_GetWorldClickDirection( Vector &direction, const CViewSetup *setup );
 #endif
 #include "luamanager.h"
 #include "hl2sb_lua_errors.h"
@@ -62,6 +61,10 @@ extern bool HL2SB_GetWorldClickDirection( Vector &direction, const CViewSetup *s
 // (LevelInit creates the player_manager entity, see gameinterface.cpp).
 #include "player_resource.h"
 #include "player_pickup.h"
+// OPGM: Player:PacketLoss reads the client net channel and Player:GetPlayerInfo
+// needs player_info_t on the server compile unit.
+#include "inetchannelinfo.h"
+#include "cdll_int.h"
 #endif
 #include "baseviewmodel_shared.h"
 #include "lbasecombatweapon_shared.h"
@@ -351,6 +354,17 @@ static int CBasePlayer_CmdRemoveKey (lua_State *L) {
   return 0;
 }
 
+static int CBasePlayer_CmdSelectWeapon (lua_State *L) {
+  CUserCmd *command = HL2SB_GetScopedUserCmd(L, 1);
+  if (!command) return luaL_argerror(L, 1, "expected an active CUserCmd");
+  CBaseCombatWeapon *weapon = luaL_checkweapon(L, 2);
+  command->weaponselect = weapon->entindex();
+  command->weaponsubtype = weapon->GetSubType();
+  lua_pushinteger(L, command->weaponselect);
+  lua_setfield(L, 1, "weaponselect");
+  return 0;
+}
+
 static int CBasePlayer_CmdSetMouseX (lua_State *L) {
   const short mouseX = (short)luaL_checkint(L, 2);
   lua_pushinteger(L, mouseX);
@@ -382,6 +396,7 @@ static int CBasePlayer_CmdTickCount (lua_State *L) {
 static const luaL_Reg HL2SB_UserCmdMeta[] = {
   {"AddKey",             CBasePlayer_CmdAddKey},
   {"RemoveKey",          CBasePlayer_CmdRemoveKey},
+  {"SelectWeapon",       CBasePlayer_CmdSelectWeapon},
   {"SetMouseX",          CBasePlayer_CmdSetMouseX},
   {"SetMouseY",          CBasePlayer_CmdSetMouseY},
   {"CommandNumber",      CBasePlayer_CmdCommandNumber},
@@ -469,6 +484,7 @@ void HL2SB_PushUserCmdTable (lua_State *L, const CUserCmd *pCmd) {
   lua_pushcfunction(L, CBasePlayer_CmdSetUpMove);      lua_setfield(L, -2, "SetUpMove");
   lua_pushcfunction(L, CBasePlayer_CmdAddKey);         lua_setfield(L, -2, "AddKey");
   lua_pushcfunction(L, CBasePlayer_CmdRemoveKey);      lua_setfield(L, -2, "RemoveKey");
+  lua_pushcfunction(L, CBasePlayer_CmdSelectWeapon);   lua_setfield(L, -2, "SelectWeapon");
   lua_pushcfunction(L, CBasePlayer_CmdSetMouseX);      lua_setfield(L, -2, "SetMouseX");
   lua_pushcfunction(L, CBasePlayer_CmdSetMouseY);      lua_setfield(L, -2, "SetMouseY");
   lua_pushcfunction(L, CBasePlayer_CmdCommandNumber);  lua_setfield(L, -2, "CommandNumber");
@@ -499,11 +515,6 @@ static int CBasePlayer_GetCurrentCommand (lua_State *L) {
   HL2SB_PushUserCmdTable(L, pCmd);
   return 1;
 #endif
-}
-
-static int CBasePlayer_DoMuzzleFlash (lua_State *L) {
-  luaL_checkplayer(L, 1)->DoMuzzleFlash();
-  return 0;
 }
 
 // HL2SB GMod SWEP compat: GMod SWEPs call owner:MuzzleFlash().
@@ -545,13 +556,33 @@ static int CBasePlayer_GetShootPos (lua_State *L) {
   return 1;
 }
 
+static bool OPGM_GetPlayerWorldClickDirection( CBasePlayer *pPlayer, Vector &direction )
+{
+#ifdef CLIENT_DLL
+  if ( pPlayer != C_BasePlayer::GetLocalPlayer() || OPGM_IsLocalWorldClickingDisabled() )
+    return false;
+
+  // Prediction must use the cursor captured for this command, including when
+  // an older command is replayed after the pointer has moved.
+  if ( const CUserCmd *pCmd = pPlayer->m_pCurrentCommand )
+  {
+    if ( pCmd->m_vecOPGMWorldClickDirection.IsZero() )
+      return false;
+    direction = pCmd->m_vecOPGMWorldClickDirection;
+    return true;
+  }
+  return HL2SB_GetWorldClickDirection( direction, NULL );
+#else
+  const CHL2_Player *pHlPlayer = dynamic_cast<const CHL2_Player *>( pPlayer );
+  return pHlPlayer != NULL && pHlPlayer->OPGMGetWorldClickDirection( direction );
+#endif
+}
+
 // HL2SB GMod SWEP compat: aim direction (GMod Owner:GetAimVector()).
 static int CBasePlayer_GetAimVector (lua_State *L) {
   CBasePlayer *player = luaL_checkplayer(L, 1);
   Vector v;
-#ifdef CLIENT_DLL
-  if (player != C_BasePlayer::GetLocalPlayer() || !HL2SB_GetWorldClickDirection(v, NULL))
-#endif
+  if ( !OPGM_GetPlayerWorldClickDirection( player, v ) )
     player->EyeVectors(&v);
   lua_pushvector(L, v);
   return 1;
@@ -673,11 +704,8 @@ static int CBasePlayer_EyeTraceInternal (lua_State *L, bool cursor) {
   }
 #endif
   Vector vForward;
-  pPlayer->EyeVectors(&vForward, NULL, NULL);
-#ifdef CLIENT_DLL
-  if (cursor && pPlayer == C_BasePlayer::GetLocalPlayer())
-    HL2SB_GetWorldClickDirection(vForward, NULL);
-#endif
+  if ( !cursor || !OPGM_GetPlayerWorldClickDirection( pPlayer, vForward ) )
+    pPlayer->EyeVectors( &vForward, NULL, NULL );
   Vector vecEye = pPlayer->EyePosition();
   Vector vecEnd = vecEye + vForward * MAX_TRACE_LENGTH;
 
@@ -1497,6 +1525,19 @@ static int CBasePlayer_Crouching (lua_State *L) {
   return 1;
 }
 
+#ifndef CLIENT_DLL
+static int CBasePlayer_SprintDisable (lua_State *L) {
+  static_cast<CHL2_Player *>(luaL_checkplayer(L, 1))->EnableSprint(false);
+  return 0;
+}
+
+static int CBasePlayer_SprintEnable (lua_State *L) {
+  const bool enable = lua_isnoneornil(L, 2) || lua_toboolean(L, 2);
+  static_cast<CHL2_Player *>(luaL_checkplayer(L, 1))->EnableSprint(enable);
+  return 0;
+}
+#endif
+
 // HL2SB (2026-10-02) GMod compat: Player:IsSprinting() -- tarkov_hud polls it
 // every HUDPaint frame for its movement indicator.
 // GMod's contract (wiki): "holding their sprint key and are allowed to
@@ -2027,6 +2068,26 @@ static int CBasePlayer___index (lua_State *L) {
     HL2SB_PushNullEntityIndex( L, lua_tostring( L, 2 ) );
     return 1;
   }
+  // Match extensions/player.lua before it replaces this native fallback.
+  // A player field must not mask a method on Player or its shared bases.
+  const char *const bases[] = { "CBaseAnimating", "CBaseEntity" };
+  lua_getmetatable(L, 1);
+  lua_pushvalue(L, 2);
+  lua_rawget(L, -2);
+  if (!lua_isnil(L, -1))
+    return 1;
+  lua_pop(L, 2);
+  for (const char *base : bases) {
+    luaL_getmetatable(L, base);
+    if (lua_istable(L, -1)) {
+      lua_pushvalue(L, 2);
+      lua_rawget(L, -2);
+      if (!lua_isnil(L, -1))
+        return 1;
+      lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+  }
   const char *field = luaL_checkstring(L, 2);
   if (Q_strcmp(field, "m_afButtonLast") == 0)
     lua_pushinteger(L, pPlayer->m_afButtonLast);
@@ -2047,35 +2108,9 @@ static int CBasePlayer___index (lua_State *L) {
   else if (lua_isrefvalid(L, pPlayer->m_nTableReference)) {
     lua_getref(L, pPlayer->m_nTableReference);
     lua_getfield(L, -1, field);
-    if (lua_isnil(L, -1)) {
-      lua_pop(L, 2);
-      lua_getmetatable(L, 1);
-      lua_getfield(L, -1, field);
-      if (lua_isnil(L, -1)) {
-        lua_pop(L, 2);
-        luaL_getmetatable(L, "CBaseAnimating");
-        lua_getfield(L, -1, field);
-        if (lua_isnil(L, -1)) {
-          lua_pop(L, 2);
-          luaL_getmetatable(L, "CBaseEntity");
-          lua_getfield(L, -1, field);
-        }
-      }
-    }
   }
   else {
-    lua_getmetatable(L, 1);
-    lua_getfield(L, -1, field);
-    if (lua_isnil(L, -1)) {
-      lua_pop(L, 2);
-      luaL_getmetatable(L, "CBaseAnimating");
-      lua_getfield(L, -1, field);
-      if (lua_isnil(L, -1)) {
-        lua_pop(L, 2);
-        luaL_getmetatable(L, "CBaseEntity");
-        lua_getfield(L, -1, field);
-      }
-    }
+    lua_pushnil(L);
   }
   return 1;
 }
@@ -2088,6 +2123,9 @@ static int CBasePlayer___newindex (lua_State *L) {
     return 0;
   }
   const char *field = luaL_checkstring(L, 2);
+#ifdef CLIENT_DLL
+  pPlayer->UpdateScriptedRenderTransform( L, field, 3 );
+#endif
   if (Q_strcmp(field, "m_afButtonLast") == 0)
     pPlayer->m_afButtonLast = luaL_checkint(L, 3);
   else if (Q_strcmp(field, "m_afButtonPressed") == 0)
@@ -2110,17 +2148,7 @@ static int CBasePlayer___newindex (lua_State *L) {
   else if (Q_strcmp(field, "m_szAnimExtension") == 0)
     Q_strcpy(pPlayer->m_szAnimExtension, luaL_checkstring(L, 3));
   else {
-    // HL2SB: < 0, not == LUA_NOREF.  LUA_REFNIL (-1) is a legal value here
-    // (entity.get() had no table when the ref was first taken), and with the
-    // old == test the write below went through lua_getref(-1), which pushes
-    // nil, so lua_setfield stored the value on itself and the field write was
-    // silently dropped.  That kept Owner.C4s nil and broke the cod_c4 addon
-    // explosion chain (shared.lua:255 "#Owner.C4s" on a nil field).
-    if (pPlayer->m_nTableReference < 0) {
-      lua_newtable(L);
-      pPlayer->m_nTableReference = luaL_ref(L, LUA_REGISTRYINDEX);
-    }
-    lua_getref(L, pPlayer->m_nTableReference);
+    HL2SB_PushEntityInstanceTable( L, pPlayer );
     lua_pushvalue(L, 3);
     lua_setfield(L, -2, field);
 	lua_pop(L, 1);
@@ -2885,13 +2913,6 @@ static int CBasePlayer_KeyDownLast (lua_State *L) {
   return 1;
 }
 
-// HL2SB GMod compat (2026-09-24): Player:StripWeapon( class ) -- wiki
-// Player:StripWeapon (SERVER realm): remove the weapon entity of this class
-// (OnRemove fires, GetOwner is nil afterwards).  The engine's GetWeapon
-// binding takes a SLOT index, not a class, and the sh_init.lua copy of this
-// method sits behind the never-loaded gmod_compatibility/ folder pass -- so
-// the class lookup happens here in C++ instead (Weapon_OwnsThisType) and the
-// weapon is deleted.  C_BaseCombatWeapon has no Delete(), so server-only.
 #ifndef CLIENT_DLL
 static int CBasePlayer_StripWeapon (lua_State *L) {
   CBasePlayer *pPlayer = luaL_checkplayer(L, 1);
@@ -2899,10 +2920,12 @@ static int CBasePlayer_StripWeapon (lua_State *L) {
   CBaseCombatWeapon *pWeapon = pPlayer->Weapon_OwnsThisType( pszClass );
   if ( pWeapon != NULL )
   {
-    pWeapon->Delete();
+    // Drop synchronously so the inventory and active slot change before the
+    // next SWEP Think. Repeated Delete calls keep postponing SUB_Remove.
+    pPlayer->Weapon_Drop( pWeapon, NULL, NULL );
+    UTIL_Remove( pWeapon );
   }
-  lua_pushboolean( L, pWeapon != NULL );
-  return 1;
+  return 0;
 }
 #endif
 
@@ -2913,18 +2936,7 @@ static int CBasePlayer_GetInfo (lua_State *L) {
   const char *pszName = luaL_checkstring(L, 2);
 #ifdef GAME_DLL
   const char *pszValue = engine->GetClientConVarValue( pPlayer->entindex(), pszName );
-  if ( pszValue && pszValue[0] )
-  {
-    lua_pushstring( L, pszValue );
-  }
-  else
-  {
-    // Lua-created tool cvars can be registered after the initial userinfo
-    // batch. Keep the requesting-player value first, then use the local cvar
-    // store as the Source/GMod fallback for that early window.
-    ConVarRef ref( pszName, true );
-    lua_pushstring( L, ref.IsValid() ? ref.GetString() : "" );
-  }
+  lua_pushstring( L, pszValue ? pszValue : "" );
 #else
   ConVarRef ref( pszName, true );
   lua_pushstring( L, ref.IsValid() ? ref.GetString() : "" );
@@ -2942,15 +2954,7 @@ static int CBasePlayer_GetInfoNum (lua_State *L) {
     return 1;
   }
   const char *pszValue = engine->GetClientConVarValue( pPlayer->entindex(), pszName );
-  if ( pszValue && pszValue[0] )
-  {
-    lua_pushnumber( L, (float)Q_atof(pszValue) );
-  }
-  else
-  {
-    ConVarRef ref( pszName, true );
-    lua_pushnumber( L, ref.IsValid() ? ref.GetFloat() : flDefault );
-  }
+  lua_pushnumber( L, pszValue && pszValue[0] ? (float)Q_atof( pszValue ) : flDefault );
 #else
   ConVarRef ref( pszName, true );
   lua_pushnumber( L, ref.IsValid() ? ref.GetFloat() : flDefault );
@@ -3513,6 +3517,254 @@ static int CBasePlayer_GetNoCollideWithTeammates( lua_State *L ) {
   return 1;
 }
 
+// ---------------------------------------------------------------------------
+// OPGM GMod compat: movement, suit power, view punch velocity, use entity,
+// user id, player info, packet loss and activity bindings.
+// ---------------------------------------------------------------------------
+
+#ifdef CLIENT_DLL
+typedef C_BaseHLPlayer OPGMHLPlayer;
+
+bool OPGM_IsLocalWorldClickingDisabled()
+{
+  C_BaseHLPlayer *pPlayer = dynamic_cast<C_BaseHLPlayer *>( C_BasePlayer::GetLocalPlayer() );
+  return pPlayer != NULL && pPlayer->OPGMIsWorldClickingDisabled();
+}
+#else
+typedef CHL2_Player OPGMHLPlayer;
+#endif
+
+static int CBasePlayer_GetCanWalk ( lua_State *L )
+{
+  OPGMHLPlayer *pPlayer = dynamic_cast<OPGMHLPlayer *>( luaL_checkplayer( L, 1 ) );
+  lua_pushboolean( L, pPlayer == NULL || pPlayer->OPGMCanWalk() );
+  return 1;
+}
+
+static int CBasePlayer_SetCanWalk ( lua_State *L )
+{
+  OPGMHLPlayer *pPlayer = dynamic_cast<OPGMHLPlayer *>( luaL_checkplayer( L, 1 ) );
+  if ( pPlayer != NULL )
+    pPlayer->OPGMSetCanWalk( lua_toboolean( L, 2 ) != 0 );
+  return 0;
+}
+
+static int CBasePlayer_IsWalking ( lua_State *L )
+{
+  CBasePlayer *pPlayer = luaL_checkplayer( L, 1 );
+#ifdef CLIENT_DLL
+  C_HL2MP_Player *pHlPlayer = dynamic_cast<C_HL2MP_Player *>( pPlayer );
+#else
+  CHL2_Player *pHlPlayer = dynamic_cast<CHL2_Player *>( pPlayer );
+#endif
+  lua_pushboolean( L, pHlPlayer != NULL && pHlPlayer->IsWalking() );
+  return 1;
+}
+
+static int CBasePlayer_StartWalking ( lua_State *L )
+{
+  CBasePlayer *pPlayer = luaL_checkplayer( L, 1 );
+#ifdef CLIENT_DLL
+  C_HL2MP_Player *pHlPlayer = dynamic_cast<C_HL2MP_Player *>( pPlayer );
+#else
+  CHL2_Player *pHlPlayer = dynamic_cast<CHL2_Player *>( pPlayer );
+#endif
+  if ( pHlPlayer != NULL )
+    pHlPlayer->StartWalking();
+  return 0;
+}
+
+static int CBasePlayer_StopWalking ( lua_State *L )
+{
+  CBasePlayer *pPlayer = luaL_checkplayer( L, 1 );
+#ifdef CLIENT_DLL
+  C_HL2MP_Player *pHlPlayer = dynamic_cast<C_HL2MP_Player *>( pPlayer );
+#else
+  CHL2_Player *pHlPlayer = dynamic_cast<CHL2_Player *>( pPlayer );
+#endif
+  if ( pHlPlayer != NULL )
+    pHlPlayer->StopWalking();
+  return 0;
+}
+
+static int CBasePlayer_StartSprinting ( lua_State *L )
+{
+  CBasePlayer *pPlayer = luaL_checkplayer( L, 1 );
+#ifdef CLIENT_DLL
+  C_HL2MP_Player *pHlPlayer = dynamic_cast<C_HL2MP_Player *>( pPlayer );
+#else
+  CHL2_Player *pHlPlayer = dynamic_cast<CHL2_Player *>( pPlayer );
+#endif
+  if ( pHlPlayer != NULL )
+    pHlPlayer->StartSprinting();
+  return 0;
+}
+
+static int CBasePlayer_StopSprinting ( lua_State *L )
+{
+  CBasePlayer *pPlayer = luaL_checkplayer( L, 1 );
+#ifdef CLIENT_DLL
+  C_HL2MP_Player *pHlPlayer = dynamic_cast<C_HL2MP_Player *>( pPlayer );
+#else
+  CHL2_Player *pHlPlayer = dynamic_cast<CHL2_Player *>( pPlayer );
+#endif
+  if ( pHlPlayer != NULL )
+    pHlPlayer->StopSprinting();
+  return 0;
+}
+
+static int CBasePlayer_GetSuitPower ( lua_State *L )
+{
+  CBasePlayer *pPlayer = luaL_checkplayer( L, 1 );
+#ifdef CLIENT_DLL
+  C_BaseHLPlayer *pHlPlayer = dynamic_cast<C_BaseHLPlayer *>( pPlayer );
+  lua_pushnumber( L, pHlPlayer ? pHlPlayer->m_HL2Local.m_flSuitPower : 0.0f );
+#else
+  CHL2_Player *pHlPlayer = dynamic_cast<CHL2_Player *>( pPlayer );
+  lua_pushnumber( L, pHlPlayer ? pHlPlayer->SuitPower_GetCurrentPercentage() : 0.0f );
+#endif
+  return 1;
+}
+
+static int CBasePlayer_GetViewPunchVelocity ( lua_State *L )
+{
+  CBasePlayer *pPlayer = luaL_checkplayer( L, 1 );
+  lua_pushangle( L, pPlayer->m_Local.m_vecPunchAngleVel.Get() );
+  return 1;
+}
+
+static int CBasePlayer_SetViewPunchVelocity ( lua_State *L )
+{
+  CBasePlayer *pPlayer = luaL_checkplayer( L, 1 );
+  pPlayer->m_Local.m_vecPunchAngleVel = luaL_checkangle( L, 2 );
+  return 0;
+}
+
+static int CBasePlayer_GetPlayerInfo ( lua_State *L )
+{
+  CBasePlayer *pPlayer = luaL_checkplayer( L, 1 );
+  if ( pPlayer == NULL || engine == NULL )
+    return 0;
+  player_info_t info = {};
+  const int iPlayerIndex = pPlayer->entindex();
+  if ( iPlayerIndex < 1 || iPlayerIndex > gpGlobals->maxClients ||
+       !engine->GetPlayerInfo( iPlayerIndex, &info ) )
+    return 0;
+
+  info.name[sizeof( info.name ) - 1] = '\0';
+  info.guid[sizeof( info.guid ) - 1] = '\0';
+  info.friendsName[sizeof( info.friendsName ) - 1] = '\0';
+  lua_newtable( L );
+  lua_pushstring( L, info.name );
+  lua_setfield( L, -2, "name" );
+  lua_pushnumber( L, info.userID );
+  lua_setfield( L, -2, "userid" );
+  lua_pushstring( L, info.guid );
+  lua_setfield( L, -2, "guid" );
+  lua_pushnumber( L, info.friendsID );
+  lua_setfield( L, -2, "friendid" );
+  lua_pushstring( L, info.friendsName );
+  lua_setfield( L, -2, "friendname" );
+  lua_pushboolean( L, info.fakeplayer );
+  lua_setfield( L, -2, "fakeplayer" );
+  lua_pushboolean( L, info.ishltv );
+  lua_setfield( L, -2, "ishltv" );
+
+  lua_newtable( L );
+  for ( int i = 0; i < MAX_CUSTOM_FILES; ++i )
+  {
+    char szHex[16];
+    Q_snprintf( szHex, sizeof( szHex ), "%08x", (unsigned int)info.customFiles[i] );
+    lua_pushstring( L, szHex );
+    lua_rawseti( L, -2, i + 1 );
+  }
+  lua_setfield( L, -2, "customfiles" );
+  lua_pushnumber( L, info.filesDownloaded );
+  lua_setfield( L, -2, "filesdownloaded" );
+  return 1;
+}
+
+static int CBasePlayer_PacketLoss ( lua_State *L )
+{
+  CBasePlayer *pPlayer = luaL_checkplayer( L, 1 );
+  int iLoss = 0;
+#ifndef CLIENT_DLL
+  if ( engine != NULL && pPlayer != NULL )
+  {
+    INetChannelInfo *pNetChannel = engine->GetPlayerNetInfo( pPlayer->entindex() );
+    if ( pNetChannel != NULL )
+    {
+      const float flLoss = pNetChannel->GetAvgLoss( FLOW_INCOMING ) * 100.0f;
+      if ( flLoss >= 100.0f )
+        iLoss = 100;
+      else if ( flLoss > 0.0f )
+        iLoss = (int)flLoss;
+    }
+  }
+#endif
+  lua_pushnumber( L, iLoss );
+  return 1;
+}
+
+// OPGM: Player:MotionSensorPos( bone ) -- the reference binding reads a
+// per-player array of twenty sensor positions and pushes one Vector; the
+// array stays zero until a motion sensor fills it, so with no sensor attached
+// the zero vector is what Lua receives.  An index outside 0..19 returns no
+// value at all, same as the reference.
+static int CBasePlayer_MotionSensorPos ( lua_State *L )
+{
+  luaL_checkplayer( L, 1 );
+  const lua_Number flBone = luaL_checknumber( L, 2 );
+  if ( !( flBone > -1 && flBone < 20 ) )
+    return 0;
+
+  lua_pushvector( L, vec3_origin );
+  return 1;
+}
+
+static int CBasePlayer_IsWorldClicking ( lua_State *L )
+{
+  OPGMHLPlayer *pPlayer = dynamic_cast<OPGMHLPlayer *>( luaL_checkplayer( L, 1 ) );
+  bool bWorldClicking = pPlayer != NULL && pPlayer->OPGMIsWorldClicking();
+#ifdef CLIENT_DLL
+  if ( pPlayer != NULL && pPlayer == C_BasePlayer::GetLocalPlayer() )
+  {
+    if ( const CUserCmd *pCmd = pPlayer->m_pCurrentCommand )
+      bWorldClicking = !pPlayer->OPGMIsWorldClickingDisabled() && !pCmd->m_vecOPGMWorldClickDirection.IsZero();
+    else
+      bWorldClicking = !pPlayer->OPGMIsWorldClickingDisabled() && OPGM_WantsWorldClicking();
+  }
+#endif
+  lua_pushboolean( L, bWorldClicking );
+  return 1;
+}
+
+static int CBasePlayer_IsWorldClickingDisabled ( lua_State *L )
+{
+  OPGMHLPlayer *pPlayer = dynamic_cast<OPGMHLPlayer *>( luaL_checkplayer( L, 1 ) );
+  lua_pushboolean( L, pPlayer != NULL && pPlayer->OPGMIsWorldClickingDisabled() );
+  return 1;
+}
+
+#ifndef CLIENT_DLL
+static int CBasePlayer_DisableWorldClicking ( lua_State *L )
+{
+  OPGMHLPlayer *pPlayer = dynamic_cast<OPGMHLPlayer *>( luaL_checkplayer( L, 1 ) );
+  if ( pPlayer != NULL )
+    pPlayer->OPGMDisableWorldClicking( lua_toboolean( L, 2 ) != 0 );
+  return 0;
+}
+
+static int CBasePlayer_SetActivity ( lua_State *L )
+{
+  CBasePlayer *pPlayer = luaL_checkplayer( L, 1 );
+  const lua_Number flActivity = luaL_checknumber( L, 2 );
+  if ( flActivity >= INT_MIN && flActivity <= INT_MAX )
+    pPlayer->SetActivity( (Activity)(int)flActivity );
+  return 0;
+}
+#endif
+
 static const luaL_Reg CBasePlayermeta[] = {
   {"SetAvoidPlayers", CBasePlayer_SetAvoidPlayers},
   {"GetAvoidPlayers", CBasePlayer_GetAvoidPlayers},
@@ -3547,7 +3799,6 @@ static const luaL_Reg CBasePlayermeta[] = {
 #ifndef CLIENT_DLL
   {"SelectWeapon", CBasePlayer_SelectWeapon},
 #endif
-  {"DoMuzzleFlash", CBasePlayer_DoMuzzleFlash},
   {"MuzzleFlash", CBasePlayer_MuzzleFlash},
   {"ExitLadder", CBasePlayer_ExitLadder},
   {"EyeAngles", CBasePlayer_EyeAngles},
@@ -3731,6 +3982,10 @@ static const luaL_Reg CBasePlayermeta[] = {
   {"Crouching", CBasePlayer_Crouching},
   // HL2SB GMod compat: Player:IsSprinting (tarkov_hud).
   {"IsSprinting", CBasePlayer_IsSprinting},
+#ifndef CLIENT_DLL
+  {"SprintDisable", CBasePlayer_SprintDisable},
+  {"SprintEnable", CBasePlayer_SprintEnable},
+#endif
   {"DoAnimationEvent", CBasePlayer_DoAnimationEvent},
   {"SetBloodColor", CBasePlayer_SetBloodColor},
   {"SetFOV", CBasePlayer_SetFOV},
@@ -3796,6 +4051,27 @@ static const luaL_Reg CBasePlayermeta[] = {
   {"IsMuted", CBasePlayer_IsMuted},
   {"SetMuted", CBasePlayer_SetMuted},
 #endif
+  {"GetCanWalk", CBasePlayer_GetCanWalk},
+  {"SetCanWalk", CBasePlayer_SetCanWalk},
+  {"StartWalking", CBasePlayer_StartWalking},
+  {"StopWalking", CBasePlayer_StopWalking},
+  {"IsWalking", CBasePlayer_IsWalking},
+  {"StartSprinting", CBasePlayer_StartSprinting},
+  {"StopSprinting", CBasePlayer_StopSprinting},
+  {"GetSuitPower", CBasePlayer_GetSuitPower},
+  {"GetViewPunchVelocity", CBasePlayer_GetViewPunchVelocity},
+  {"SetViewPunchVelocity", CBasePlayer_SetViewPunchVelocity},
+  {"GetEntityInUse", CBasePlayer_GetUseEntity},
+  {"UserID", CBasePlayer_GetUserID},
+  {"GetPlayerInfo", CBasePlayer_GetPlayerInfo},
+  {"PacketLoss", CBasePlayer_PacketLoss},
+  {"MotionSensorPos", CBasePlayer_MotionSensorPos},
+  {"IsWorldClicking", CBasePlayer_IsWorldClicking},
+  {"IsWorldClickingDisabled", CBasePlayer_IsWorldClickingDisabled},
+#ifndef CLIENT_DLL
+  {"DisableWorldClicking", CBasePlayer_DisableWorldClicking},
+  {"SetActivity", CBasePlayer_SetActivity},
+#endif
   {"__index", CBasePlayer___index},
   {"__newindex", CBasePlayer___newindex},
   {"__eq", CBasePlayer___eq},
@@ -3809,8 +4085,17 @@ static int luasrc_ToBasePlayer (lua_State *L) {
   return 1;
 }
 
+static int luasrc_Player(lua_State *L) {
+  const lua_Integer userID = luaL_checkinteger(L, 1);
+  CBasePlayer *player = NULL;
+  if (userID >= 0 && userID <= INT_MAX)
+    player = UTIL_PlayerByUserId(static_cast<int>(userID));
+  lua_pushplayer(L, player);
+  return 1;
+}
 
 static const luaL_Reg CBasePlayer_funcs[] = {
+  {"Player", luasrc_Player},
   {"ToBasePlayer", luasrc_ToBasePlayer},
   {NULL, NULL}
 };

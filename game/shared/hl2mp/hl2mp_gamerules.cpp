@@ -34,8 +34,7 @@
 	#include "lbaseplayer_shared.h"
 	#include "ltakedamageinfo.h"
 	#include "mathlib/lvector.h"
-	// HL2SB: engine timer pump (game/shared/lua/ltimer.cpp), see Think() below.
-	// Local prototype on purpose -- luasrclib.h touch would force a full rebuild.
+	#include "igamesystem.h"
 	LUA_API void HL2SB_TimerTick( void );
 #endif
 
@@ -205,6 +204,54 @@ static const char *s_PreserveEnts[] =
 extern bool HL2SB_CleanupFilterMatches( const char *classname );
 extern bool HL2SB_IsNativeCleanupInProgress();
 extern void HL2SB_CleanupTick();
+extern void HL2SB_ProcessLuaEntityRemovals();
+extern void HL2SB_ClearLuaEntityRemovals();
+
+// Server Lua runs before entities. The timer queue is serviced between
+// Think and Tick even if the game clock did not advance during a pause.
+class CServerLuaFrameSystem : public CAutoGameSystemPerFrame
+{
+public:
+	void LevelInitPreEntity() override
+	{
+		m_lastTime = -1.0;
+		m_lastTick = -1;
+	}
+
+	void LevelShutdownPostEntity() override
+	{
+		HL2SB_ClearLuaEntityRemovals();
+	}
+
+	void FrameUpdatePreEntityThink() override
+	{
+		if ( !L )
+			return;
+
+		if ( m_lastTime != gpGlobals->curtime )
+		{
+			m_lastTime = gpGlobals->curtime;
+			BEGIN_LUA_CALL_HOOK( "Think" );
+			END_LUA_CALL_HOOK( 0, 0 );
+		}
+
+		HL2SB_TimerTick();
+		HL2SB_ProcessLuaEntityRemovals();
+
+		if ( m_lastTick != gpGlobals->tickcount )
+		{
+			m_lastTick = gpGlobals->tickcount;
+			BEGIN_LUA_CALL_HOOK( "Tick" );
+			END_LUA_CALL_HOOK( 0, 0 );
+		}
+	}
+
+private:
+	double m_lastTime = -1.0;
+	int m_lastTick = -1;
+};
+
+static CServerLuaFrameSystem s_ServerLuaFrameSystem;
 #endif
 
 
@@ -601,28 +648,8 @@ void CHL2MPRules::Think( void )
 	if ( timeScale )
 		timeScale->SetGameTimeScale( m_fTimeScale );
 #endif
-#if defined ( LUA_SDK )
-	BEGIN_LUA_CALL_HOOK( "Think" );
-	END_LUA_CALL_HOOK( 0, 0 );
-
-	// HL2SB GMod compat (2026-09-24): GM:Tick - "called every game tick"
-	// (GMod wiki), server side this rides the gamerules think, which is the
-	// per-tick cadence.  The client half of Tick fires from
-	// ClientModeShared::Update.  Same local-prototype rule as the timer pump
-	// below: keep luasrclib.h untouched (no header dependency propagation).
-	BEGIN_LUA_CALL_HOOK( "Tick" );
-	END_LUA_CALL_HOOK( 0, 0 );
-
-#ifndef CLIENT_DLL
+#if defined( LUA_SDK ) && !defined( CLIENT_DLL )
 	if ( L != NULL ) HL2SB_CleanupTick();
-	// HL2SB (2026-09-21): the engine timer library (game/shared/lua/ltimer.cpp)
-	// is pumped here, one frame per call -- the same deal GMod makes with its
-	// engine-internal DoSimpleTimers.  Local prototype on purpose: putting it
-	// in luasrclib.h would force a full-tree rebuild (waf has no header
-	// dependency propagation), and only the two pump sites need it.
-	if ( L != NULL )
-		HL2SB_TimerTick();
-#endif
 #endif
 
 #ifndef CLIENT_DLL
@@ -1610,7 +1637,7 @@ const char *CHL2MPRules::GetGameDescription( void )
 #if !defined( HL2SB )
 	return "Deathmatch"; 
 #else
-	return "Half-Life 2 Sandbox";
+	return "My Garry's Mod Server";
 #endif
 //	if( uldm.GetBool() )
 //		return "Ultimate Deathmatch";
@@ -1665,9 +1692,12 @@ void CHL2MPRules::Precache( void )
 
 #ifdef HL2SB
 	// Load model configs only (no precache - engine handles custom models)
-	Msg( "[HL2SB] Loading configs...\n" );
+	extern ConVar hl2sb_dev_msgs;
+	if ( hl2sb_dev_msgs.GetBool() )
+		Msg( "[HL2SB] Loading configs...\n" );
 	HL2SB_EnsureModelConfigsLoaded();
-	Msg( "[HL2SB] Loaded %d configs\n", g_nHL2SB_ModelConfigCount );
+	if ( hl2sb_dev_msgs.GetBool() )
+		Msg( "[HL2SB] Loaded %d configs\n", g_nHL2SB_ModelConfigCount );
 #endif
 }
 
@@ -1685,6 +1715,16 @@ bool CHL2MPRules::ShouldCollide( int collisionGroup0, int collisionGroup1 )
 	if ( collisionGroup1 == HL2COLLISION_GROUP_SPIT &&
 		( collisionGroup0 == HL2COLLISION_GROUP_SPIT || collisionGroup0 == COLLISION_GROUP_PLAYER_MOVEMENT ) )
 		return false;
+
+#ifdef HL2SB
+	// Walking and stuck checks use PLAYER_MOVEMENT. After the spit exception,
+	// GMod applies the same pair rules as PLAYER (including PASSABLE_DOOR).
+	// BaseClass sorts again if mapping the higher group changes the order.
+	if ( collisionGroup0 == COLLISION_GROUP_PLAYER_MOVEMENT )
+		collisionGroup0 = COLLISION_GROUP_PLAYER;
+	if ( collisionGroup1 == COLLISION_GROUP_PLAYER_MOVEMENT )
+		collisionGroup1 = COLLISION_GROUP_PLAYER;
+#endif
 
 	if ( (collisionGroup0 == COLLISION_GROUP_PLAYER || collisionGroup0 == COLLISION_GROUP_PLAYER_MOVEMENT) &&
 		collisionGroup1 == COLLISION_GROUP_WEAPON )
@@ -1795,6 +1835,21 @@ CAmmoDef *GetAmmoDef()
 		def.AddAmmoType("CombineHeavyCannon",	DMG_BULLET,				TRACER_LINE,			40,	40, NULL, 10 * 750 * 12, AMMO_FORCE_DROP_IF_CARRIED ); // hit like a 10 kg weight at 750 ft/s
 		def.AddAmmoType("ammo_proto1",			DMG_BULLET,				TRACER_LINE,			0, 0, 10, 0, 0 );
 #endif // HL2_EPISODIC
+#ifdef HL2SB
+		def.AddAmmoType( "9mmRound",		DMG_BULLET | DMG_NEVERGIB,	TRACER_LINE, "sk_plr_dmg_9mm_bullet",	"sk_npc_dmg_9mm_bullet","sk_max_9mm_bullet",	BULLET_IMPULSE(500, 1325), 0 );
+		def.AddAmmoType( "357Round",		DMG_BULLET | DMG_NEVERGIB,	TRACER_NONE, "sk_plr_dmg_357_bullet",	NULL,					"sk_max_357_bullet",	BULLET_IMPULSE(650, 6000), 0 );
+		def.AddAmmoType( "BuckshotHL1",		DMG_BULLET | DMG_BUCKSHOT,	TRACER_LINE, "sk_plr_dmg_hl1buckshot",		NULL,					"sk_max_hl1buckshot",		BULLET_IMPULSE(200, 1200), 0 );
+		def.AddAmmoType( "XBowBoltHL1",		DMG_BULLET | DMG_NEVERGIB,	TRACER_LINE, "sk_plr_dmg_xbow_bolt_plr",NULL,					"sk_max_xbow_bolt",		BULLET_IMPULSE( 200, 1200), 0 );
+		def.AddAmmoType( "MP5_Grenade",		DMG_BURN   | DMG_BLAST,		TRACER_NONE, "sk_plr_dmg_mp5_grenade",	NULL,					"sk_max_mp5_grenade",	0, 0 );
+		def.AddAmmoType( "RPG_Rocket",		DMG_BURN | DMG_BLAST,		TRACER_NONE, "sk_plr_dmg_rpg",			NULL,					"sk_max_rpg_rocket",	0, 0 );
+		def.AddAmmoType( "Uranium",			DMG_ENERGYBEAM,				TRACER_NONE, NULL,						NULL,					"sk_max_uranium",		0, 0 );
+		def.AddAmmoType( "GrenadeHL1",		DMG_BURN | DMG_BLAST,		TRACER_NONE, "sk_plr_dmg_hl1grenade",		NULL,					"sk_max_hl1grenade",		0, 0 );
+		def.AddAmmoType( "Hornet",			DMG_BULLET,					TRACER_NONE, "sk_plr_dmg_hornet",		"sk_npc_dmg_hornet",	"sk_max_hornet",		BULLET_IMPULSE(100, 1200), 0 );
+		def.AddAmmoType( "Snark",			DMG_SLASH,					TRACER_NONE, "sk_snark_dmg_bite",		NULL,					"sk_max_snark",			0, 0 );
+		def.AddAmmoType( "TripMine",		DMG_BURN   | DMG_BLAST,		TRACER_NONE, "sk_plr_dmg_hl1tripmine",		NULL,					"sk_max_hl1tripmine",		0, 0 );
+		def.AddAmmoType( "Satchel",			DMG_BURN   | DMG_BLAST,		TRACER_NONE, "sk_plr_dmg_hl1satchel",		NULL,					"sk_max_hl1satchel",		0, 0 );
+		def.AddAmmoType( "12mmRound",		DMG_BULLET | DMG_NEVERGIB,	TRACER_LINE, NULL,						"sk_npc_dmg_12mm_bullet",NULL,					BULLET_IMPULSE(300, 1200), 0 );
+#else
 		def.AddAmmoType( "9mmRound",		DMG_BULLET | DMG_NEVERGIB,	TRACER_LINE, "sk_plr_dmg_9mm_bullet",	"sk_npc_dmg_9mm_bullet","sk_max_9mm_bullet",	BULLET_IMPULSE(500, 1325), 0 );
 		def.AddAmmoType( "357Round",		DMG_BULLET | DMG_NEVERGIB,	TRACER_NONE, "sk_plr_dmg_357_bullet",	NULL,					"sk_max_357_bullet",	BULLET_IMPULSE(650, 6000), 0 );
 		def.AddAmmoType( "MP5_Grenade",		DMG_BURN   | DMG_BLAST,		TRACER_NONE, "sk_plr_dmg_mp5_grenade",	NULL,					"sk_max_mp5_grenade",	0, 0 );
@@ -1808,6 +1863,7 @@ CAmmoDef *GetAmmoDef()
 		def.AddAmmoType( "BuckshotHL1",		DMG_BULLET | DMG_BUCKSHOT,	TRACER_LINE, "sk_plr_dmg_buckshot",		NULL,					"sk_max_buckshot",		BULLET_IMPULSE(200, 1200), 0 );
 		def.AddAmmoType( "XBowBoltHL1",		DMG_BULLET | DMG_NEVERGIB,	TRACER_LINE, "sk_plr_dmg_xbow_bolt_plr",NULL,					"sk_max_xbow_bolt",		BULLET_IMPULSE( 200, 1200), 0 );
 		def.AddAmmoType( "GrenadeHL1",		DMG_BURN | DMG_BLAST,		TRACER_NONE, "sk_plr_dmg_grenade",		NULL,					"sk_max_grenade",		0, 0 );
+#endif
 
 #ifdef LUA_SDK
 		// HL2SB: the Lua side owns the ammo definitions.

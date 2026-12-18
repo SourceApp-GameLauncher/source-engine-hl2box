@@ -44,6 +44,12 @@
 #include "istudiorender.h"
 #include "mathlib/lvmatrix.h"
 #include "materialsystem/imaterial.h"
+#include "materialsystem/limaterial.h"
+#include "engine/imaterialdecals.h"
+#include "engine/IStaticPropMgr.h"
+#include "engine/ICollideable.h"
+#include "engine/ivmodelinfo.h"
+#include "model_types.h"
 #include "c_te_effect_dispatch.h"
 #include "c_pixel_visibility.h"
 #include "physpropclientside.h"
@@ -453,15 +459,15 @@ static int luasrc_SharedRandomAngle (lua_State *L) {
 class CLuaTraceFilter : public ITraceFilter
 {
 public:
-	CLuaTraceFilter( void ) { m_L = NULL; m_nRef = LUA_NOREF; m_nType = LUA_TNIL; m_pPassEnt = NULL; m_nCollisionGroup = COLLISION_GROUP_NONE; m_bIgnoreWorld = false; m_bWhitelist = false; }
+	CLuaTraceFilter( void ) { m_L = NULL; m_nRef = LUA_NOREF; m_nType = LUA_TNIL; m_pFilterEntity = NULL; m_nCollisionGroup = COLLISION_GROUP_NONE; m_bIgnoreWorld = false; m_bWhitelist = false; }
 	~CLuaTraceFilter() { Release(); }
 
-	void Setup( lua_State *pL, int nIndex, IHandleEntity *pPassEnt, int nCollisionGroup )
+	void Setup( lua_State *pL, int nIndex, IHandleEntity *pFilterEntity, int nCollisionGroup )
 	{
 		Release();
 
 		m_L = pL;
-		m_pPassEnt = pPassEnt;
+		m_pFilterEntity = pFilterEntity;
 		m_nCollisionGroup = nCollisionGroup;
 		m_nType = lua_type( pL, nIndex );
 
@@ -494,16 +500,6 @@ public:
 
 			lua_pop( pL, 1 );
 		}
-		else
-		{
-			// entity (or nil / the NULL sentinel): on the plain engine path an
-			// entity filter went to CTraceFilterSimple; when the trace is routed
-			// through this filter (because of `ignoreworld`) it still has to be
-			// honoured, so keep it as the pass entity.
-			CBaseEntity *pEnt = lua_toentity( pL, nIndex );
-			if ( pEnt != NULL )
-				m_pPassEnt = pEnt;
-		}
 	}
 
 	// HL2SB GMod compat: GMod's util.TraceLine family takes `ignoreworld = true`
@@ -514,11 +510,6 @@ public:
 	void SetWhitelist( bool whitelist )
 	{
 		m_bWhitelist = whitelist;
-		if ( whitelist && m_pPassEnt )
-		{
-			m_ignoreList.AddToTail( EntityFromEntityHandle( m_pPassEnt ) );
-			m_pPassEnt = NULL;
-		}
 	}
 
 	void Release( void )
@@ -548,9 +539,6 @@ public:
 		if ( !StandardFilterRules( pHandleEntity, contentsMask ) )
 			return false;
 
-		if ( !PassServerEntityFilter( pHandleEntity, m_pPassEnt ) )
-			return false;
-
 		if ( m_L == NULL )
 			return true;
 
@@ -564,7 +552,9 @@ public:
 		if ( g_pGameRules && !g_pGameRules->ShouldCollide( m_nCollisionGroup, pEntity->GetCollisionGroup() ) )
 			return false;
 
-		bool listed = false;
+		// A single Lua entity has the same identity-only semantics as a
+		// one-element list. Native pass filters also skip the owner and owned entities.
+		bool listed = m_pFilterEntity == pHandleEntity;
 		if ( m_ignoreList.Count() > 0 )
 		{
 			for ( int i = 0; i < m_ignoreList.Count(); ++i )
@@ -603,7 +593,7 @@ private:
 	lua_State				*m_L;
 	int						 m_nRef;
 	int						 m_nType;
-	IHandleEntity			*m_pPassEnt;
+	IHandleEntity			*m_pFilterEntity;
 	int						 m_nCollisionGroup;
 	bool					 m_bIgnoreWorld;
 	bool                     m_bWhitelist;
@@ -629,7 +619,7 @@ private:
 // CLuaTraceFilter above).
 //-----------------------------------------------------------------------------
 static bool luasrc_TraceArgsFromTable (lua_State *L, Vector *pStart, Vector *pEnd, Vector *pMins, Vector *pMaxs,
-                                        int *pMask, CBaseEntity **ppFilter, int *pCollisionGroup, CLuaTraceFilter &luaFilter)
+                                        int *pMask, int *pCollisionGroup, CLuaTraceFilter &luaFilter)
 {
   *pStart = vec3_origin;
   *pEnd = vec3_origin;
@@ -642,7 +632,6 @@ static bool luasrc_TraceArgsFromTable (lua_State *L, Vector *pStart, Vector *pEn
   // CONTENTS_DEBRIS/CONTENTS_HITBOX, so the old default stopped eye traces on
   // gibs that GMod traces pass straight through.
   *pMask = MASK_SOLID;
-  *ppFilter = NULL;
   *pCollisionGroup = COLLISION_GROUP_NONE;
 
   lua_getfield( L, 1, "start" );
@@ -687,18 +676,15 @@ static bool luasrc_TraceArgsFromTable (lua_State *L, Vector *pStart, Vector *pEn
 
   lua_getfield( L, 1, "filter" );
 
-  if ( lua_isfunction( L, -1 ) || lua_istable( L, -1 ) || bIgnoreWorld || whitelist )
+  CBaseEntity *pFilterEntity = lua_toentity( L, -1 );
+  if ( pFilterEntity || lua_isfunction( L, -1 ) || lua_istable( L, -1 ) || bIgnoreWorld || whitelist )
   {
-    // Routing through the Lua filter either because the filter IS a Lua value
-    // or because ignoreworld needs a ShouldHitEntity hook.  Entity and nil
-    // filters are captured inside Setup.
-    luaFilter.Setup( L, -1, NULL, *pCollisionGroup );
+    luaFilter.Setup( L, -1, pFilterEntity, *pCollisionGroup );
     luaFilter.SetIgnoreWorld( bIgnoreWorld );
     luaFilter.SetWhitelist( whitelist );
   }
   else
   {
-    *ppFilter = lua_toentity( L, -1 );
     lua_pop( L, 1 );
     return false;
   }
@@ -725,12 +711,11 @@ static int luasrc_UTIL_TraceLine (lua_State *L) {
   HL2SB_FrameStatsCatScope fcScope( HL2SB_FCAT_UTIL_TRACE );
   if ( lua_istable( L, 1 ) ) {
     Vector vecStart, vecEnd, vecMins, vecMaxs;
-    CBaseEntity *pFilter = NULL;
     int nMask = MASK_SHOT, nCollisionGroup = COLLISION_GROUP_NONE;
     CGameTrace trace;
 
     CLuaTraceFilter luaFilter;
-    const bool useLuaFilter = luasrc_TraceArgsFromTable( L, &vecStart, &vecEnd, &vecMins, &vecMaxs, &nMask, &pFilter, &nCollisionGroup, luaFilter );
+    const bool useLuaFilter = luasrc_TraceArgsFromTable( L, &vecStart, &vecEnd, &vecMins, &vecMaxs, &nMask, &nCollisionGroup, luaFilter );
 
     // GMod line traces test studio hitboxes even when the supplied mask omits them.
     nMask |= CONTENTS_HITBOX;
@@ -738,7 +723,7 @@ static int luasrc_UTIL_TraceLine (lua_State *L) {
     if ( useLuaFilter )
       UTIL_TraceLine( vecStart, vecEnd, nMask, &luaFilter, &trace );
     else
-      UTIL_TraceLine( vecStart, vecEnd, nMask, pFilter, nCollisionGroup, &trace );
+      UTIL_TraceLine( vecStart, vecEnd, nMask, NULL, nCollisionGroup, &trace );
 
     luaFilter.Release();
 
@@ -753,17 +738,16 @@ static int luasrc_UTIL_TraceLine (lua_State *L) {
 static int luasrc_UTIL_TraceHull (lua_State *L) {
   if ( lua_istable( L, 1 ) ) {
     Vector vecStart, vecEnd, vecMins, vecMaxs;
-    CBaseEntity *pFilter = NULL;
     int nMask = MASK_SHOT, nCollisionGroup = COLLISION_GROUP_NONE;
     CGameTrace trace;
 
     CLuaTraceFilter luaFilter;
-    const bool useLuaFilter = luasrc_TraceArgsFromTable( L, &vecStart, &vecEnd, &vecMins, &vecMaxs, &nMask, &pFilter, &nCollisionGroup, luaFilter );
+    const bool useLuaFilter = luasrc_TraceArgsFromTable( L, &vecStart, &vecEnd, &vecMins, &vecMaxs, &nMask, &nCollisionGroup, luaFilter );
 
     if ( useLuaFilter )
       UTIL_TraceHull( vecStart, vecEnd, vecMins, vecMaxs, nMask, &luaFilter, &trace );
     else
-      UTIL_TraceHull( vecStart, vecEnd, vecMins, vecMaxs, nMask, pFilter, nCollisionGroup, &trace );
+      UTIL_TraceHull( vecStart, vecEnd, vecMins, vecMaxs, nMask, NULL, nCollisionGroup, &trace );
 
     luaFilter.Release();
 
@@ -796,12 +780,11 @@ static int luasrc_UTIL_TraceEntity (lua_State *L) {
   {
     CBaseEntity *pEntity = luaL_checkentity( L, 2 );
     Vector vecStart, vecEnd, vecMins, vecMaxs;
-    CBaseEntity *pFilter = NULL;
     int nMask = MASK_SHOT, nCollisionGroup = COLLISION_GROUP_NONE;
     CGameTrace trace;
 
     CLuaTraceFilter luaFilter;
-    const bool useLuaFilter = luasrc_TraceArgsFromTable( L, &vecStart, &vecEnd, &vecMins, &vecMaxs, &nMask, &pFilter, &nCollisionGroup, luaFilter );
+    const bool useLuaFilter = luasrc_TraceArgsFromTable( L, &vecStart, &vecEnd, &vecMins, &vecMaxs, &nMask, &nCollisionGroup, luaFilter );
 
     Vector vecHullMin = pEntity->CollisionProp()->OBBMins();
     Vector vecHullMax = pEntity->CollisionProp()->OBBMaxs();
@@ -809,7 +792,7 @@ static int luasrc_UTIL_TraceEntity (lua_State *L) {
     if ( useLuaFilter )
       UTIL_TraceHull( vecStart, vecEnd, vecHullMin, vecHullMax, nMask, &luaFilter, &trace );
     else
-      UTIL_TraceHull( vecStart, vecEnd, vecHullMin, vecHullMax, nMask, pFilter, nCollisionGroup, &trace );
+      UTIL_TraceHull( vecStart, vecEnd, vecHullMin, vecHullMax, nMask, NULL, nCollisionGroup, &trace );
 
     luaFilter.Release();
 
@@ -898,37 +881,86 @@ static int luasrc_UTIL_DecalMaterial (lua_State *L) {
   const char *name = luaL_checkstring(L, 1);
   if ((unsigned char)name[0] <= ' ')
     return 0;
-  const int index = decalsystem->GetDecalIndexForName(name);
-  if (index < 0)
-    return 0;
-  const char *material = decalsystem->GetDecalNameForIndex(index);
+  const char *material = GetDecalMaterialForName(name);
   if (!material || !material[0])
     return 0;
   lua_pushstring(L, material);
   return 1;
 }
 
-// HL2SB GMod compat (2026-09-23): GMod's util.Decal( name, start, end,
-// filter = NULL ) -- "Performs a trace and paints a decal to the surface hit"
-// (wiki; built-in names include ManhackCut, Impact.Concrete, Scorch, ...).
-// This fork only had util.DecalTrace( trace, name ), so the CF beast pack's
-// melee (weapon_cf_base.lua:65, util.Decal("ManhackCut", sp, ran)) died on
-// "attempt to call a nil value (field 'Decal')" on every wall hit.
+#ifdef CLIENT_DLL
+static IHL2SBMaterialDecals *s_MaterialDecals;
+
+void HL2SB_MaterialDecalConnect( CreateInterfaceFn factory )
+{
+  s_MaterialDecals = static_cast<IHL2SBMaterialDecals *>(factory(HL2SB_MATERIAL_DECALS_VERSION, NULL));
+}
+
+static int luasrc_UTIL_DecalEx (lua_State *L) {
+  IMaterial *material = luaL_checkmaterial(L, 1);
+  Vector position = luaL_checkvector(L, 3);
+  Vector normal = luaL_checkvector(L, 4);
+  Color color = lua_istable(L, 5) ? lua_tocolor(L, 5) : Color(255, 0, 255, 255);
+  const color32 rgba = { (byte)color.r(), (byte)color.g(), (byte)color.b(), (byte)color.a() };
+  float width = (float)luaL_checknumber(L, 6);
+  float height = (float)luaL_checknumber(L, 7);
+  CBaseEntity *entity = lua_toentity(L, 2);
+  if (!s_MaterialDecals || !entity || !entity->GetModel() || !material || material->IsErrorMaterial() ||
+      !position.IsValid() || !normal.IsValid() || normal.IsZero() ||
+      !IsFinite(width) || !IsFinite(height) || width <= 0 || height <= 0)
+    return 0;
+
+  MDLCACHE_CRITICAL_SECTION();
+  if (entity->IsWorld()) {
+    // Static props appear as world hits with a one-based hitbox number.
+    trace_t trace;
+    UTIL_TraceLine(position - normal, position + normal * 10.0f, MASK_SOLID, NULL, COLLISION_GROUP_NONE, &trace);
+    if (trace.DidHitWorld() && trace.hitbox > 0 && staticpropmgr) {
+      ICollideable *prop = staticpropmgr->GetStaticPropByIndex(trace.hitbox - 1);
+      IClientUnknown *unknown = prop ? prop->GetIClientUnknown() : NULL;
+      if (unknown)
+        s_MaterialDecals->ProjectMaterialDecal(material, unknown->GetClientRenderable(), 0, position, normal, rgba, width, height);
+    }
+  } else if (modelinfo->GetModelType(entity->GetModel()) == mod_brush) {
+    matrix3x4_t transform;
+    AngleMatrix(entity->GetAbsAngles(), entity->GetAbsOrigin(), transform);
+    Vector localPosition, localNormal;
+    VectorITransform(position, transform, localPosition);
+    VectorIRotate(normal, transform, localNormal);
+    position = localPosition;
+    normal = localNormal;
+  }
+  s_MaterialDecals->ProjectMaterialDecal(material, entity->GetClientRenderable(), entity->entindex(), position, normal, rgba, width, height);
+  return 0;
+}
+#endif
+
 static int luasrc_UTIL_Decal (lua_State *L) {
   const char *pszDecal = luaL_checkstring( L, 1 );
+  if ( (unsigned char)pszDecal[0] <= ' ' )
+    return 0;
+
+  int nDecal = decalsystem->GetDecalIndexForName( pszDecal );
+  if ( nDecal < 0 )
+    return 0;
+
   Vector vecStart = luaL_checkvector( L, 2 );
   Vector vecEnd = luaL_checkvector( L, 3 );
-  CBaseEntity *pFilter = ( lua_gettop( L ) >= 4 && !lua_isnoneornil( L, 4 ) ) ? lua_toentity( L, 4 ) : NULL;
+  CLuaTraceFilter filter;
+  CBaseEntity *pFilterEntity = lua_isnoneornil( L, 4 ) ? NULL : lua_toentity( L, 4 );
+  if ( pFilterEntity || lua_istable( L, 4 ) )
+    filter.Setup( L, 4, pFilterEntity, COLLISION_GROUP_NONE );
 
   CGameTrace trace;
-  UTIL_TraceLine( vecStart, vecEnd, MASK_SHOT, pFilter, COLLISION_GROUP_NONE, &trace );
+  UTIL_TraceLine( vecStart, vecEnd, MASK_SOLID, &filter, &trace );
+  if ( trace.fraction == 1.0f || !trace.m_pEnt )
+    return 0;
 
-  // Same guard as the engine's own UTIL_DecalTrace callers: nothing hit ->
-  // nothing to paint (UTIL_DecalTrace early-outs on fraction == 1.0 anyway,
-  // but it also dereferences m_pEnt, so don't even call it into the void).
-  if ( trace.fraction < 1.0f && trace.m_pEnt != NULL )
-    UTIL_DecalTrace( &trace, pszDecal );
-
+  // Lua decals are broadcast even when the caller is predicting an effect.
+  CBroadcastRecipientFilter recipients;
+  recipients.SetIgnorePredictionCull( true );
+  te->Decal( recipients, 0.0f, &trace.endpos, &trace.startpos,
+             trace.GetEntityIndex(), trace.hitbox, nDecal );
   return 0;
 }
 
@@ -3045,12 +3077,11 @@ static int luasrc_UTIL_BlastDamageInfo (lua_State *L) {
 static int luasrc_UTIL_TraceEntityHull (lua_State *L) {
   if ( lua_istable( L, 1 ) ) {
     Vector vecStart, vecEnd, vecMins, vecMaxs;
-    CBaseEntity *pFilter = NULL;
     int nMask = MASK_SHOT, nCollisionGroup = COLLISION_GROUP_NONE;
     CGameTrace trace;
 
     CLuaTraceFilter luaFilter;
-    const bool useLuaFilter = luasrc_TraceArgsFromTable( L, &vecStart, &vecEnd, &vecMins, &vecMaxs, &nMask, &pFilter, &nCollisionGroup, luaFilter );
+    const bool useLuaFilter = luasrc_TraceArgsFromTable( L, &vecStart, &vecEnd, &vecMins, &vecMaxs, &nMask, &nCollisionGroup, luaFilter );
 
     CBaseEntity *pEnt = lua_toentity( L, 2 );
     if ( !pEnt ) {
@@ -3213,6 +3244,9 @@ static const luaL_Reg util_funcs[] = {
   {"DecalTrace",  luasrc_UTIL_DecalTrace},
   {"DecalMaterial",  luasrc_UTIL_DecalMaterial},
   {"Decal",  luasrc_UTIL_Decal},
+#ifdef CLIENT_DLL
+  {"DecalEx", luasrc_UTIL_DecalEx},
+#endif
   // {"UTIL_IsSpaceEmpty",  luasrc_UTIL_IsSpaceEmpty},
   {"IsSpaceEmpty",  luasrc_UTIL_IsSpaceEmpty},
   // {"UTIL_PlayerByIndex",  luasrc_UTIL_PlayerByIndex},

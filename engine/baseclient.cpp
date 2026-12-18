@@ -11,9 +11,11 @@
 #include "baseclient.h"
 #include "server.h"
 #include "host.h"
+#include "sys_dll.h"
 #include "networkstringtable.h"
 #include "framesnapshot.h"
 #include "GameEventManager.h"
+#include "tier0/threadtools.h"
 #include "LocalNetworkBackdoor.h"
 #include "dt_send_eng.h"
 #ifndef SWDS
@@ -36,6 +38,7 @@
 
 extern IServerGameDLL	*serverGameDLL;
 extern ConVar tv_enable;
+extern ConVar sv_visiblemaxplayers;
 
 ConVar sv_namechange_cooldown_seconds( "sv_namechange_cooldown_seconds", "30.0", FCVAR_NONE, "When a client name change is received, wait N seconds before allowing another name change" );
 ConVar sv_netspike_on_reliable_snapshot_overflow( "sv_netspike_on_reliable_snapshot_overflow", "0", FCVAR_NONE, "If nonzero, the server will dump a netspike trace if a client is dropped due to reliable snapshot overflow" );
@@ -59,6 +62,7 @@ CBaseClient::CBaseClient()
 #endif
 	m_bConVarsChanged = false;
 	m_bInitialConVarsSet = false;
+	m_bPendingFullUpdateEvent = false;
 	m_bSendServerInfo = false;
 	m_bFullyAuthenticated = false;
 	m_fTimeLastNameChange = 0.0;
@@ -169,18 +173,8 @@ char const *CBaseClient::GetUserSetting(char const *pchCvar) const
 		return "";
 	}
 
-	const char * value = m_ConVars->GetString( pchCvar, "" );
-
-	if ( value[0]==0 )
-	{
-		// check if this var even existed
-		if ( m_ConVars->GetDataType( pchCvar ) ==	KeyValues::TYPE_NONE )
-		{
-			DevMsg( "GetUserSetting: cvar '%s' unknown.\n", pchCvar );
-		}
-	}
-
-	return value;
+	// Missing addon settings are normal during signon. Callers supply defaults.
+	return m_ConVars->GetString( pchCvar, "" );
 }
 
 void CBaseClient::SetUserCVar( const char *pchCvar, const char *value)
@@ -229,6 +223,8 @@ void CBaseClient::FreeBaselines()
 
 void CBaseClient::Clear()
 {
+	m_bPendingFullUpdateEvent = false;
+	m_OPGMLicenseOwner = CSteamID();
 	// Throw away any residual garbage in the channel.
 	if ( m_NetChannel )
 	{
@@ -679,19 +675,30 @@ bool CBaseClient::SendServerInfo( void )
 
 	bf_write msg( "SV_SendServerinfo->msg", buffer, NET_MAX_PAYLOAD );
 
-	// Only send this message to developer console, or multiplayer clients.
-	if ( developer.GetBool() || m_Server->IsMultiplayer() )
+	// Report the active server and game mode for local games as well.
 	{
-		char devtext[ 2048 ];
-		int curplayers = m_Server->GetNumClients();
+		char devtext[2048], players[128];
+		const int maxPlayers = m_Server->GetMaxClients();
+		if ( maxPlayers == 1 )
+		{
+			Q_strncpy( players, "Singleplayer", sizeof( players ) );
+		}
+		else if ( sv_visiblemaxplayers.GetInt() > 0 )
+		{
+			Q_snprintf( players, sizeof( players ), "%i / %i (%i visible)",
+				m_Server->GetNumClients(), maxPlayers, sv_visiblemaxplayers.GetInt() );
+		}
+		else
+		{
+			Q_snprintf( players, sizeof( players ), "%i / %i", m_Server->GetNumClients(), maxPlayers );
+		}
 
-		Q_snprintf( devtext, sizeof( devtext ), 
-			"\n%s\nMap: %s\nPlayers: %i / %i\nBuild: %d\nServer Number: %i\n\n",
-			serverGameDLL->GetGameDescription(),
-			m_Server->GetMapName(),
-			curplayers, m_Server->GetMaxClients(),
-			build_number(),
-			m_Server->GetSpawnCount() );
+		const ConVarRef mode( "gamemode", true );
+		Q_snprintf( devtext, sizeof( devtext ),
+			"\n%s\nGamemode: %s (%s)\nMap: %s\nPlayers: %s\nBuild: %s (%i)\nServer Number: %i\n\n",
+			m_Server->GetName(), serverGameDLL->GetGameDescription(),
+			mode.IsValid() ? mode.GetString() : "unknown", m_Server->GetMapName(), players,
+			GetSteamInfIDVersionInfo().szVersionString, build_number(), m_Server->GetSpawnCount() );
 
 		SVC_Print printMsg( devtext );
 
@@ -1458,6 +1465,9 @@ void CBaseClient::ClientRequestNameChange( const char *pszNewName )
 
 void CBaseClient::CheckFlushNameChange( bool bShowStatusMessage /*= false*/ )
 {
+	if ( m_bPendingFullUpdateEvent )
+		DispatchFullUpdateEvent();
+
 	if ( !IsConnected() )
 		return;
 	
@@ -1525,6 +1535,28 @@ void CBaseClient::OnRequestFullUpdate()
 	m_pBaseline = framesnapshotmanager->CreateEmptySnapshot( 0, MAX_EDICTS );
 
 	DevMsg("Sending full update to Client %s\n", GetClientName() );
+	DispatchFullUpdateEvent();
+}
+
+void CBaseClient::DispatchFullUpdateEvent()
+{
+	// Snapshot workers defer game and Lua listeners to the server's main-thread flush.
+	if ( !ThreadInMainThread() )
+	{
+		m_bPendingFullUpdateEvent = true;
+		return;
+	}
+
+	m_bPendingFullUpdateEvent = false;
+	IGameEvent *event = g_GameEventManager.CreateEvent( "OnRequestFullUpdate" );
+	if ( event )
+	{
+		event->SetInt( "userid", GetUserID() );
+		event->SetInt( "index", GetPlayerSlot() );
+		event->SetString( "name", GetClientName() );
+		event->SetString( "networkid", GetNetworkIDString() );
+		g_GameEventManager.FireEvent( event );
+	}
 }
 
 //-----------------------------------------------------------------------------
@@ -1702,6 +1734,7 @@ const USERID_t CBaseClient::GetNetworkID() const
 void CBaseClient::SetSteamID( const CSteamID &steamID )
 {
 	m_SteamID = steamID;
+	m_OPGMLicenseOwner = CSteamID();
 }
 
 void CBaseClient::SetMaxRoutablePayloadSize( int nMaxRoutablePayloadSize )

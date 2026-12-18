@@ -15,6 +15,7 @@ void HL2SB_InitClientLuaServices( struct lua_State *state );
 bool HL2SB_LoadClientDerma( struct lua_State *state );
 #include "vgui_int.h"
 #include "clientmode.h"
+#include "inetchannelinfo.h"
 #include "iinput.h"
 #include "iviewrender.h"
 #include "ivieweffects.h"
@@ -175,6 +176,7 @@ bool HL2SB_LoadClientDerma( struct lua_State *state );
 #ifdef LUA_SDK
 #include "basescripted.h"
 #include "luamanager.h"
+#include "lua_saverestore.h"
 #include "luacachefile.h"
 #include "mountaddons.h"
 #include "hl2sb_gma.h"
@@ -192,6 +194,8 @@ bool HL2SB_LoadClientDerma( struct lua_State *state );
 
 // memdbgon must be the last include file in a .cpp file!!!
 #include "tier0/memdbgon.h"
+
+extern ConVar hl2sb_dev_msgs;
 
 extern IClientMode *GetClientModeNormal();
 
@@ -1007,6 +1011,11 @@ int GetParticleSystemIndex( const char *pParticleSystemName )
 	if ( pParticleSystemName )
 	{
 		int nIndex = g_pStringTableParticleEffectNames->FindStringIndex( pParticleSystemName );
+		if ( nIndex == INVALID_STRING_INDEX )
+		{
+			PrecacheParticleSystem( pParticleSystemName );
+			nIndex = g_pStringTableParticleEffectNames->FindStringIndex( pParticleSystemName );
+		}
 		if ( nIndex != INVALID_STRING_INDEX )
 			return nIndex;
 		DevWarning("Client: Missing precache for particle system \"%s\"!\n", pParticleSystemName );
@@ -1107,7 +1116,8 @@ static void OPGMOS_CleanTempFiles( void )
 	ConVarRef refDeleteTempFiles( "gmod_delete_temp_files" );
 	if ( refDeleteTempFiles.IsValid() && refDeleteTempFiles.GetBool() )
 	{
-		Msg( "Clearning temporary files...\n" );
+		if ( hl2sb_dev_msgs.GetBool() )
+			Msg( "Clearing temporary files...\n" );
 		OPGMOS_DeleteTempTree( "materials/temp/" );
 		OPGMOS_DeleteTempTree( "sound/temp/" );
 		OPGMOS_DeleteTempTree( "download/user_custom/" );
@@ -1188,6 +1198,8 @@ int CHLClient::Init( CreateInterfaceFn appSystemFactory, CreateInterfaceFn physi
 #endif
 #ifdef LUA_SDK
 	{
+		extern void HL2SB_MaterialDecalConnect( CreateInterfaceFn );
+		HL2SB_MaterialDecalConnect( appSystemFactory );
 		extern void HL2SB_BrushSurfaceConnect( CreateInterfaceFn );
 		HL2SB_BrushSurfaceConnect( appSystemFactory );
 		extern void HL2SB_RenderBrushOverrideConnect( CreateInterfaceFn );
@@ -1392,6 +1404,9 @@ int CHLClient::Init( CreateInterfaceFn appSystemFactory, CreateInterfaceFn physi
 	g_pGameSaveRestoreBlockSet->AddBlockHandler( GetEntitySaveRestoreBlockHandler() );
 	g_pGameSaveRestoreBlockSet->AddBlockHandler( GetPhysSaveRestoreBlockHandler() );
 	g_pGameSaveRestoreBlockSet->AddBlockHandler( GetViewEffectsRestoreBlockHandler() );
+#ifdef LUA_SDK
+	g_pGameSaveRestoreBlockSet->AddBlockHandler( HL2SB_GetLuaSaveRestoreBlockHandler() );
+#endif
 
 	ClientWorldFactoryInit();
 
@@ -1518,6 +1533,9 @@ void CHLClient::Shutdown( void )
 	C_BaseAnimating::ShutdownBoneSetupThreadPool();
 	ClientWorldFactoryShutdown();
 
+#ifdef LUA_SDK
+	g_pGameSaveRestoreBlockSet->RemoveBlockHandler( HL2SB_GetLuaSaveRestoreBlockHandler() );
+#endif
 	g_pGameSaveRestoreBlockSet->RemoveBlockHandler( GetViewEffectsRestoreBlockHandler() );
 	g_pGameSaveRestoreBlockSet->RemoveBlockHandler( GetPhysSaveRestoreBlockHandler() );
 	g_pGameSaveRestoreBlockSet->RemoveBlockHandler( GetEntitySaveRestoreBlockHandler() );
@@ -2883,6 +2901,15 @@ void CHLClient::FrameStageNotify( ClientFrameStage_t curStage )
 #if defined( LUA_SDK )
 		if ( L != NULL )
 		{
+			// Normally driven by PreEntityPacketReceived. Fall back to the
+			// local tick only while the connection is timing out.
+			INetChannelInfo *channel = engine->GetNetChannelInfo();
+			if ( channel && channel->IsTimingOut() )
+			{
+				LUA_API void HL2SB_TimerTick( void );
+				HL2SB_TimerTick();
+			}
+
 			BEGIN_LUA_CALL_HOOK( "Tick" );
 			END_LUA_CALL_HOOK( 0, 0 );
 		}

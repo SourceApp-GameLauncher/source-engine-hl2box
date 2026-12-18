@@ -298,6 +298,7 @@ public:
 // Methods of IClientRenderable
 public:
 
+	void							UpdateScriptedRenderTransform( lua_State *state, const char *field, int value );
 	virtual const Vector&			GetRenderOrigin( void );
 	virtual const QAngle&			GetRenderAngles( void );
 	virtual Vector					GetObserverCamOrigin( void ) { return GetRenderOrigin(); }	// Return the origin for player observers tracking this target
@@ -1059,6 +1060,7 @@ public:
 
 	// Sets physics parameters
 	void				SetFriction( float flFriction );
+	float				GetFriction() const { return m_flFriction; }
 
 	void				SetGravity( float flGravity );
 	float				GetGravity( void ) const;
@@ -1303,6 +1305,10 @@ public:
 
 	// HL2SB GMod compat: Entity:SetRenderBounds() (see the setter above).
 	bool							m_bScriptedRenderBounds;
+	bool							m_bScriptedRenderOrigin;
+	bool							m_bScriptedRenderAngles;
+	Vector							m_vecScriptedRenderOrigin;
+	QAngle							m_angScriptedRenderAngles;
 	Vector							m_vecScriptedRenderBoundsMin;
 	Vector							m_vecScriptedRenderBoundsMax;
 
@@ -1471,6 +1477,9 @@ public:
 	// a render handle, and is put into the spatial partition.
 	bool InitializeAsClientEntityByIndex( int iIndex, RenderGroup_t renderGroup );
 
+	// Computes the water level + type
+	void UpdateWaterState();
+
 private:
 	friend void OnRenderStart();
 
@@ -1522,9 +1531,6 @@ private:
 	void LinkChild( C_BaseEntity *pParent, C_BaseEntity *pChild );
 	void HierarchySetParent( C_BaseEntity *pNewParent );
 	void UnlinkFromHierarchy();
-
-	// Computes the water level + type
-	void UpdateWaterState();
 
 	// Checks a sweep without actually performing the move
 	void PhysicsCheckSweep( const Vector& vecAbsStart, const Vector &vecAbsDelta, trace_t *pTrace );

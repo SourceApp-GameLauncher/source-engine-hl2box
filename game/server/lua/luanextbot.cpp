@@ -332,6 +332,7 @@ void CLuaNextBotIntention::OnNavAreaChanged( CNavArea *enteredArea, CNavArea *le
 // The entity.
 //-----------------------------------------------------------------------------
 BEGIN_DATADESC( CLuaNextBot )
+	DEFINE_EMBEDDED( m_BoneFollowerManager ),
 END_DATADESC()
 
 CLuaNextBot::CLuaNextBot( void )
@@ -603,6 +604,7 @@ void CLuaNextBot::UpdateOnRemove( void )
 		EndLuaCall( 1 );
 	}
 
+	m_BoneFollowerManager.DestroyBoneFollowers();
 	BaseClass::UpdateOnRemove();
 }
 
@@ -1164,7 +1166,7 @@ public:
 		// 700 and one line later GetDesiredSpeed() says 0" on a single object.
 		const float flReadBack = NextBotGroundLocomotion::GetDesiredSpeed();
 
-		if ( flReadBack != speed )
+		if ( hl2sb_dev_msgs.GetBool() && flReadBack != speed )
 		{
 			static int s_nUnstuckLogs = 0;
 

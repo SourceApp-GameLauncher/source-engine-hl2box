@@ -10,6 +10,8 @@
 #include "cbase.h"
 #include "vphysics_interface.h"
 #include "vphysics/performance.h"
+#include "vphysics/friction.h"
+#include "tier1/utlvector.h"
 #include "luamanager.h"
 #include "inputsystem/ButtonCode.h"
 #include "luasrclib.h"
@@ -20,6 +22,9 @@
 #include "mathlib/vmatrix.h"
 #include "igamesystem.h"
 #include "physics_shared.h"
+#ifndef CLIENT_DLL
+#include "physics_impact_damage.h"
+#endif
 #include "tier1/utlmap.h"
 #include <climits>
 
@@ -1035,6 +1040,68 @@ static int IPhysicsObject_GetVolume (lua_State *L) {
   return 1;
 }
 
+static int IPhysicsObject_GetSurfaceArea (lua_State *L) {
+  const CPhysCollide *pShape = luaL_checkphysicsobject( L, 1 )->GetCollide();
+  if ( !pShape || !physcollision )
+    return 0;
+  lua_pushnumber( L, physcollision->CollideSurfaceArea( const_cast<CPhysCollide *>( pShape ) ) );
+  return 1;
+}
+
+static int IPhysicsObject_GetFrictionSnapshot (lua_State *L) {
+  IPhysicsObject *pObject = luaL_checkphysicsobject( L, 1 );
+  IPhysicsFrictionSnapshot *pSnapshot = pObject->CreateFrictionSnapshot();
+  if ( !pSnapshot ) {
+    lua_newtable( L );
+    return 1;
+  }
+
+  // Do not hold the physics iterator across Lua allocations or callbacks.
+  struct Contact_t {
+    IPhysicsObject *pOther;
+    float flEnergyAbsorbed, flFrictionCoefficient, flNormalForce;
+    Vector vecNormal, vecContactPoint;
+    int iMaterial, iMaterialOther;
+  };
+  CUtlVector<Contact_t> contacts;
+  for ( ; pSnapshot->IsValid(); pSnapshot->NextFrictionData() ) {
+    Contact_t &contact = contacts[contacts.AddToTail()];
+    contact.pOther = pSnapshot->GetObject( 1 );
+    contact.flEnergyAbsorbed = pSnapshot->GetEnergyAbsorbed();
+    contact.flFrictionCoefficient = pSnapshot->GetFrictionCoefficient();
+    contact.flNormalForce = pSnapshot->GetNormalForce();
+    pSnapshot->GetSurfaceNormal( contact.vecNormal );
+    pSnapshot->GetContactPoint( contact.vecContactPoint );
+    contact.iMaterial = pSnapshot->GetMaterial( 0 );
+    contact.iMaterialOther = pSnapshot->GetMaterial( 1 );
+  }
+  pObject->DestroyFrictionSnapshot( pSnapshot );
+
+  lua_createtable( L, contacts.Count(), 0 );
+  for ( int i = 0; i < contacts.Count(); ++i ) {
+    const Contact_t &contact = contacts[i];
+    lua_createtable( L, 0, 8 );
+    lua_pushphysicsobject( L, contact.pOther );
+    lua_setfield( L, -2, "Other" );
+    lua_pushnumber( L, contact.flEnergyAbsorbed );
+    lua_setfield( L, -2, "EnergyAbsorbed" );
+    lua_pushnumber( L, contact.flFrictionCoefficient );
+    lua_setfield( L, -2, "FrictionCoefficient" );
+    lua_pushnumber( L, contact.flNormalForce );
+    lua_setfield( L, -2, "NormalForce" );
+    lua_pushvector( L, contact.vecNormal );
+    lua_setfield( L, -2, "Normal" );
+    lua_pushvector( L, contact.vecContactPoint );
+    lua_setfield( L, -2, "ContactPoint" );
+    lua_pushinteger( L, contact.iMaterial );
+    lua_setfield( L, -2, "Material" );
+    lua_pushinteger( L, contact.iMaterialOther );
+    lua_setfield( L, -2, "MaterialOther" );
+    lua_rawseti( L, -2, i + 1 );
+  }
+  return 1;
+}
+
 static int IPhysicsObject_GetMassCenterLocalSpace (lua_State *L) {
   lua_pushvector(L, luaL_checkphysicsobject(L, 1)->GetMassCenterLocalSpace());
   return 1;
@@ -1306,6 +1373,32 @@ static int IPhysicsObject_SetGameIndex (lua_State *L) {
   return 0;
 }
 
+static int IPhysicsObject_SetInertia (lua_State *L) {
+  IPhysicsObject *object = luaL_checkphysicsobject(L, 1);
+  Vector inertia = luaL_checkvector(L, 2);
+  if (!inertia.IsValid()) return 0;
+  for (int i = 0; i < 3; ++i)
+    if (inertia[i] == 0.0f) inertia[i] = 1.0f;
+
+  const bool frozen = !object->IsMotionEnabled();
+  if (frozen) object->EnableMotion(true);
+  object->SetInertia(inertia);
+  if (frozen) object->EnableMotion(false);
+  return 0;
+}
+
+#ifndef CLIENT_DLL
+static int IPhysicsObject_GetStress (lua_State *L) {
+  IPhysicsObject *object = luaL_checkphysicsobject(L, 1);
+  CBaseEntity *owner = static_cast<CBaseEntity *>(object->GetGameData());
+  vphysics_objectstress_t stress = {};
+  if (owner && physenv) CalculateObjectStress(object, owner, &stress);
+  lua_pushnumber(L, stress.exertedStress);
+  lua_pushnumber(L, stress.receivedStress);
+  return 2;
+}
+#endif
+
 static int IPhysicsObject_SetMass (lua_State *L) {
   IPhysicsObject *object = luaL_checkphysicsobject(L, 1);
   float mass = (float)luaL_checknumber(L, 2);
@@ -1340,6 +1433,14 @@ static int IPhysicsObject_SetVelocity (lua_State *L) {
   IPhysicsObject *object = luaL_checkphysicsobject(L, 1);
   Vector velocity = luaL_checkvector(L, 2);
   if (velocity.IsValid()) {
+#ifndef CLIENT_DLL
+    // Collision response still owns the angular velocity until the step ends.
+    extern bool HL2SB_InLuaPhysicsCollide();
+    if (HL2SB_InLuaPhysicsCollide()) {
+      PhysCallbackSetVelocity(object, velocity);
+      return 0;
+    }
+#endif
     Vector oldVelocity, angularVelocity;
     object->GetVelocity(&oldVelocity, &angularVelocity);
     object->SetVelocity(&velocity, &angularVelocity);
@@ -1470,6 +1571,17 @@ static int IPhysicsObject_SetAngleVelocity (lua_State *L) {
   return 0;
 }
 
+static int IPhysicsObject_SetAngleVelocityInstantaneous (lua_State *L) {
+  IPhysicsObject *object = luaL_checkphysicsobject(L, 1);
+  AngularImpulse angularVelocity = luaL_checkvector(L, 2);
+  if (angularVelocity.IsValid()) {
+    Vector velocity, ignoredAngular;
+    object->GetVelocity(&velocity, &ignoredAngular);
+    object->SetVelocityInstantaneous(&velocity, &angularVelocity);
+  }
+  return 0;
+}
+
 static int IPhysicsObject_AddAngleVelocity (lua_State *L) {
   IPhysicsObject *object = luaL_checkphysicsobject(L, 1);
   AngularImpulse angularVelocity = luaL_checkvector(L, 2);
@@ -1559,6 +1671,11 @@ static const luaL_Reg IPhysicsObjectmeta[] = {
   {"GetAABB", IPhysicsObject_GetAABB},
   {"GetMass", IPhysicsObject_GetMass},
   {"GetVolume", IPhysicsObject_GetVolume},
+  {"GetSurfaceArea", IPhysicsObject_GetSurfaceArea},
+#ifndef CLIENT_DLL
+  {"GetStress", IPhysicsObject_GetStress},
+#endif
+  {"GetFrictionSnapshot", IPhysicsObject_GetFrictionSnapshot},
   {"GetMassCenterLocalSpace", IPhysicsObject_GetMassCenterLocalSpace},
   {"GetMassCenter", IPhysicsObject_GetMassCenterLocalSpace},  /* HL2SB: GMod's name (local-space center of mass) */
   {"GetMaterialIndex", IPhysicsObject_GetMaterialIndex},
@@ -1593,6 +1710,7 @@ static const luaL_Reg IPhysicsObjectmeta[] = {
   {"RemoveShadowController", IPhysicsObject_RemoveShadowController},
   {"RemoveTrigger", IPhysicsObject_RemoveTrigger},
   {"SetAngleVelocity", IPhysicsObject_SetAngleVelocity},
+  {"SetAngleVelocityInstantaneous", IPhysicsObject_SetAngleVelocityInstantaneous},
   {"SetBuoyancyRatio", IPhysicsObject_SetBuoyancyRatio},
   {"SetCallbackFlags", IPhysicsObject_SetCallbackFlags},
   {"SetContents", IPhysicsObject_SetContents},
@@ -1601,6 +1719,7 @@ static const luaL_Reg IPhysicsObjectmeta[] = {
   {"SetGameFlags", IPhysicsObject_SetGameFlags},
   {"SetGameIndex", IPhysicsObject_SetGameIndex},
   {"SetMass", IPhysicsObject_SetMass},
+  {"SetInertia", IPhysicsObject_SetInertia},
   {"SetMaterial", IPhysicsObject_SetMaterial},
   {"SetMaterialIndex", IPhysicsObject_SetMaterialIndex},
   {"SetShadow", IPhysicsObject_SetShadow},

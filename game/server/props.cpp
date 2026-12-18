@@ -206,17 +206,17 @@ void CBaseProp::Spawn( void )
 			UTIL_Remove( this );
 			return;
 		}
+		// Sandbox allows dynamic props to reuse physics models. Only malformed
+		// prop_data rejects the model, regardless of which prop class uses it.
+#if !defined( HL2SB )
 		else if ( iResult == PARSE_FAILED_NO_DATA )
 		{
 			// If we don't have data, but we're a prop_physics, fail
 			if ( FClassnameIs( this, "prop_physics" ) )
 			{
-				
-#if !HL2SB
 				DevWarning( "%s at %.0f %.0f %0.f uses model %s, which has no propdata which means it must be used on a prop_static. DELETED.\n", GetClassname(), GetAbsOrigin().x, GetAbsOrigin().y, GetAbsOrigin().z, szModel );
 				UTIL_Remove( this );
 				return;
-#endif
 			}
 		}
 		else if ( iResult == PARSE_SUCCEEDED )
@@ -229,6 +229,7 @@ void CBaseProp::Spawn( void )
 				return;
 			}
 		}
+#endif
 	}
 
 	SetMoveType( MOVETYPE_PUSH );
@@ -1739,9 +1740,8 @@ void CBreakableProp::Break( CBaseEntity *pBreaker, const CTakeDamageInfo &info )
 		WRITE_ANGLES( GetAbsAngles() );
 		MessageEnd();
 
-#ifndef HL2MP
-		UTIL_Remove( this );
-#endif
+		if ( !ClassMatches( "prop_physics_respawnable" ) )
+			UTIL_Remove( this );
 		return;
 	}
 
@@ -1805,9 +1805,9 @@ void CBreakableProp::Break( CBaseEntity *pBreaker, const CTakeDamageInfo &info )
 		}
 	}
 
-#ifndef HL2MP
-	UTIL_Remove( this );
-#endif
+	// Only respawnable props keep the original entity for Materialize().
+	if ( !ClassMatches( "prop_physics_respawnable" ) )
+		UTIL_Remove( this );
 }
 
 

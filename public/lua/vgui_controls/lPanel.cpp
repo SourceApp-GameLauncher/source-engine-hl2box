@@ -16,6 +16,7 @@
 #include <vgui/IVGui.h>
 #include <vgui/IInput.h>
 #include <vgui/ISurface.h>
+#include <vgui/ISystem.h>
 #include <vgui/IPanel.h>
 #include <vgui/IPanelFocusExt.h>
 #include <Color.h>
@@ -57,6 +58,7 @@
 #include "../../../game/client/lua/servo/servo_ime_menu.h"
 #include "html_backend_abi.h"
 #include "hl2sb_menu_lifecycle.h"
+#include "../../../game/shared/opgm_worldclick.h"
 
 #if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
 #define HL2SB_MAC_CEF 1
@@ -67,6 +69,7 @@
 #if defined(_WIN32)
 #include <windows.h>
 #undef GetClassName
+#undef ShellExecute
 #elif (defined(__linux__) && !defined(__ANDROID__)) || HL2SB_MAC_CEF
 #include <dlfcn.h>
 #include <sys/stat.h>
@@ -906,14 +909,18 @@ bool HL2SB_GetScreenClickDirection(Vector &direction, int x, int y, const CViewS
   return VectorNormalize(direction) > 0.0f;
 }
 
-// Use the actual input target; a button or captured control blocks world aiming.
-bool HL2SB_GetWorldClickDirection(Vector &direction, const CViewSetup *setup) {
+// Use the actual input target, so a button or captured control blocks world aiming.
+bool OPGM_WantsWorldClicking() {
   if (!::L || !input() || !surface() || !ipanel() || !surface()->IsCursorVisible()) return false;
   if (enginevgui && enginevgui->IsGameUIVisible()) return false;
   VPANEL target = input()->GetMouseCapture();
   if (!target) target = input()->GetMouseOver();
   Panel *panel = target ? ipanel()->GetPanel(target, GetControlsModuleName()) : NULL;
-  if (!panel || !panel->IsVisible() || !Panel_IsWorldClickerValue(::L, panel)) return false;
+  return panel && panel->IsVisible() && Panel_IsWorldClickerValue(::L, panel);
+}
+
+bool HL2SB_GetWorldClickDirection(Vector &direction, const CViewSetup *setup) {
+  if (!OPGM_WantsWorldClicking() || OPGM_IsLocalWorldClickingDisabled()) return false;
   int x, y;
   input()->GetCursorPos(x, y);
   return HL2SB_GetScreenClickDirection(direction, x, y, setup);
@@ -1689,7 +1696,7 @@ static int Panel_Remove (lua_State *L) {
   if (!pPanel || pPanel == GetClientHudPanel() || pPanel == s_ParentToHUDPanel.Get()) return 0;
 
   if ( pPanel && vgui::ivgui() ) {
-    vgui::ivgui()->MarkPanelForDeletion(pPanel->GetVPanel());
+    pPanel->MarkForDeletion();
   }
 
   return 0;
@@ -2702,6 +2709,7 @@ static bool HL2SB_InitializeCEF()
 #if HL2SB_MAC_CEF
   s_htmlCefCreateAttempted = true;
 #endif
+  Msg( "Attempting to load Chromium...\n" );
   s_htmlCefRuntime = s_htmlCefAPI->create(cache, helperArg);
   if (!s_htmlCefRuntime) {
     Warning("CEF HTML: backend initialization failed.\n");
@@ -3060,9 +3068,12 @@ public:
   HLSBServoView *m_servo;
 #if HL2SB_DESKTOP_CEF
   HtmlView *m_cef;
+  bool m_cefDocumentReady = false;
   bool m_cefDoubleClick[3];
   std::vector<std::pair<std::string, std::string> > m_cefCallbacks;
 #endif
+  bool m_openLinksExternally = false;
+  bool m_creditsMode = false;
   int m_servoTexture;
   uint64_t m_servoSequence;
   std::vector<unsigned char> m_servoPixels;
@@ -3280,6 +3291,70 @@ public:
     END_LUA_CALL_PANEL_METHOD(1, 0);
   }
 
+#if HL2SB_DESKTOP_CEF
+  static const char *CreditsURL() { return "asset://credits/CREDITS.html"; }
+  static const char *CreditsFile() { return "bin/chromium/CREDITS.html"; }
+  static bool IsChromeCreditsURL(const char *url)
+  {
+    return url && (!Q_stricmp(url, "chrome://credits/") || !Q_stricmp(url, "chrome://credits") ||
+                   !Q_stricmp(url, CreditsURL()));
+  }
+  static bool IsWebURL(const char *url)
+  {
+    return url && (!Q_strnicmp(url, "https://", 8) || !Q_strnicmp(url, "http://", 7));
+  }
+  static void ApplyCreditsStyleAndLinks(HtmlView *cef, bool isCredits, bool openLinksExternally)
+  {
+    if (!cef) return;
+    if (isCredits) {
+      s_htmlCefAPI->eval_js(cef,
+        "const style=document.createElement('style');"
+        "style.textContent=`html,body{background:#fff;color:#000;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:13px;margin:16px 20px}"
+        "a{color:#0000ee;text-decoration:underline;cursor:pointer}"
+        ".page-title{font-size:22px;font-weight:bold}"
+        "#print-link{float:right;font-size:12px;margin-left:12px}"
+        "[hidden]{display:none!important}"
+        ".show-all{float:right;color:#0000ee;text-decoration:underline;cursor:pointer}"
+        ".open-sourced{margin:12px 0 16px 0}"
+        ".product{background:#eff3ff;border-radius:4px;padding:6px 10px;margin:5px 0;overflow:auto}"
+        ".product .title{font-weight:bold}"
+        ".product .homepage,.product .show{float:right;color:#0000ee;text-decoration:underline;cursor:pointer;margin-left:10px}"
+        ".product .homepage:before{content:'- ';color:#000;text-decoration:none;display:inline-block;margin-right:4px}"
+        ".show:after{content:'show license'}"
+        ".show-all:after{content:'Show all licenses'}"
+        ".show:has(:checked):after{content:'hide license'}"
+        ".show-all:has(:checked):after{content:'Hide all licenses'}"
+        ".license{display:none;clear:both;padding-top:6px}"
+        ".show:has(:checked)+.license,body:has(.show-all :checked) .license{display:block}"
+        "pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f8f9fa;padding:8px;border:1px solid #d0d7de;margin:4px 0 0 0;font-size:12px}`;"
+        "document.head.appendChild(style);");
+    }
+    if (isCredits || openLinksExternally) {
+      s_htmlCefAPI->eval_js(cef,
+        "if(!window.__opgmExternalLinksWired){window.__opgmExternalLinksWired=true;"
+        "document.addEventListener('click',e=>{const a=e.target.closest('a');"
+        "if(e.isTrusted&&a&&/^https?:$/.test(a.protocol)){e.preventDefault();console.log('hl2sb-ext-link:'+a.href);}});}");
+    }
+  }
+
+  virtual bool HandlePrivateCEFEvent(const HtmlEvent &) { return false; }
+
+  virtual void UploadCEFFrame(const HtmlFrame &frame)
+  {
+    m_servoPixels.resize(static_cast<size_t>(frame.width) * frame.height * 4);
+    for (uint32_t y = 0; y < frame.height; ++y) {
+      const uint8_t *src = frame.pixels + static_cast<size_t>(y) * frame.stride;
+      uint8_t *dst = &m_servoPixels[static_cast<size_t>(y) * frame.width * 4];
+      for (uint32_t x = 0; x < frame.width; ++x) {
+        dst[0] = src[2]; dst[1] = src[1]; dst[2] = src[0]; dst[3] = src[3];
+        src += 4; dst += 4;
+      }
+    }
+    if (!m_servoTexture) m_servoTexture = surface()->CreateNewTextureID(true);
+    surface()->DrawSetTextureRGBA(m_servoTexture, &m_servoPixels[0], frame.width, frame.height, 1, true);
+  }
+#endif
+
   virtual void OnThink()
   {
     BaseClass::OnThink();
@@ -3290,8 +3365,18 @@ public:
       s_htmlCefAPI->pump(s_htmlCefRuntime);
       HtmlEvent event;
       while (m_cef && s_htmlCefAPI->poll(m_cef, &event)) {
+        if (HandlePrivateCEFEvent(event)) continue;
         const char *value = event.a ? event.a : "";
         if (event.type == HTML_EVENT_ASSET_REQUEST) {
+          if (m_creditsMode && !Q_stricmp(value, CreditsURL())) {
+            CUtlBuffer bytes;
+            const bool found = filesystem->ReadFile(CreditsFile(), "BASE_PATH", bytes);
+            s_htmlCefAPI->asset_reply(m_cef, event.id, found ? 200 : 404,
+              found ? "text/html; charset=utf-8" : "text/plain",
+              found ? static_cast<const uint8_t *>(bytes.Base()) : NULL,
+              found ? bytes.TellPut() : 0);
+            continue;
+          }
           std::string path;
           CUtlBuffer contents;
           const bool found = (HL2SB_AssetPath(value, path) || HL2SB_MapImagePath(value, path)) &&
@@ -3306,6 +3391,11 @@ public:
           const std::string reply = Live() ? ServoBridgeReply(value) : std::string("[]");
           s_htmlCefAPI->reply(m_cef, event.id, reply.c_str());
         } else if (event.type == HTML_EVENT_CONSOLE) {
+          if ((m_creditsMode || m_openLinksExternally) && !Q_strncmp(value, "hl2sb-ext-link:", 15) &&
+              IsWebURL(value + 15)) {
+            vgui::system()->ShellExecute("open", value + 15);
+            continue;
+          }
           // RUNLUA is dispatched without source details so the original DHTML
           // ConsoleMessage handler can apply its SetAllowLua check.
           const bool runLua = !Q_strncmp(value, "RUNLUA:", 7);
@@ -3322,13 +3412,16 @@ public:
           END_LUA_CALL_PANEL_METHOD(runLua ? 1 : 4, 0);
         } else if (event.type == HTML_EVENT_LOAD_START) {
           m_loading = true;
+          m_cefDocumentReady = false;
           m_servoURL = value;
           BEGIN_LUA_CALL_PANEL_METHOD("OnBeginLoadingDocument");
             lua_pushstring(m_lua_State, value);
           END_LUA_CALL_PANEL_METHOD(1, 0);
         } else if (event.type == HTML_EVENT_DOCUMENT_READY) {
+          m_cefDocumentReady = true;
           for (size_t i = 0; i < m_cefCallbacks.size(); ++i)
             s_htmlCefAPI->register_js(m_cef, m_cefCallbacks[i].first.c_str(), m_cefCallbacks[i].second.c_str());
+          ApplyCreditsStyleAndLinks(m_cef, m_creditsMode && !Q_stricmp(value, CreditsURL()), m_openLinksExternally);
           BEGIN_LUA_CALL_PANEL_METHOD("OnDocumentReady");
             lua_pushstring(m_lua_State, value);
           END_LUA_CALL_PANEL_METHOD(1, 0);
@@ -3356,6 +3449,13 @@ public:
           for (Panel *active = this; active; active = active->GetParent())
             if (active->IsMarkedForDeletion()) return;
         } else if (event.type == HTML_EVENT_NAV_REQUEST) {
+          if (m_creditsMode) {
+            const bool allowCredits = !Q_stricmp(value, CreditsURL());
+            if (!allowCredits && m_openLinksExternally && IsWebURL(value))
+              vgui::system()->ShellExecute("open", value);
+            s_htmlCefAPI->reply(m_cef, event.id, allowCredits ? "true" : "false");
+            continue;
+          }
           std::string assetPath;
           const bool allowed = !Q_stricmp(value, "about:blank") ||
             !Q_strnicmp(value, "http://", 7) || !Q_strnicmp(value, "https://", 8) ||
@@ -3367,17 +3467,7 @@ public:
       if (s_htmlCefAPI->lock_frame(m_cef, &frame)) {
         if (frame.pixels && frame.width && frame.height && frame.sequence != m_servoSequence &&
             frame.width <= 16384 && frame.height <= 16384 && frame.stride >= frame.width * 4) {
-          m_servoPixels.resize(static_cast<size_t>(frame.width) * frame.height * 4);
-          for (uint32_t y = 0; y < frame.height; ++y) {
-            const uint8_t *src = frame.pixels + static_cast<size_t>(y) * frame.stride;
-            uint8_t *dst = &m_servoPixels[static_cast<size_t>(y) * frame.width * 4];
-            for (uint32_t x = 0; x < frame.width; ++x) {
-              dst[0] = src[2]; dst[1] = src[1]; dst[2] = src[0]; dst[3] = src[3];
-              src += 4; dst += 4;
-            }
-          }
-          if (!m_servoTexture) m_servoTexture = surface()->CreateNewTextureID(true);
-          surface()->DrawSetTextureRGBA(m_servoTexture, &m_servoPixels[0], frame.width, frame.height, 1, true);
+          UploadCEFFrame(frame);
           m_servoSequence = frame.sequence;
           Repaint();
         }
@@ -3801,10 +3891,28 @@ public:
     }
   }
 
+  bool HasLiveBackend() const
+  {
+#if HL2SB_DESKTOP_CEF
+    if (m_cef != NULL) return true;
+#endif
+    return m_servo != NULL;
+  }
+
+  void SetOpenLinksExternally(bool state) { m_openLinksExternally = state; }
+
   void LoadURL(const char *url)
   {
 #if HL2SB_DESKTOP_CEF
     if (m_cef) {
+      if (m_lua_State == LGameUI && IsChromeCreditsURL(url)) {
+        m_creditsMode = true;
+        m_loading = true;
+        m_servoURL = CreditsURL();
+        s_htmlCefAPI->navigate(m_cef, CreditsURL());
+        return;
+      }
+      m_creditsMode = false;
       std::string assetPath;
       if (Q_stricmp(url, "about:blank") && Q_strnicmp(url, "http://", 7) &&
           Q_strnicmp(url, "https://", 8) && !HL2SB_AssetPath(url, assetPath) &&
@@ -3869,6 +3977,123 @@ public:
 #if HL2SB_DESKTOP_CEF
 namespace
 {
+const char kProjectURL[] = "https://github.com/stephen-cusi/source-engine-mod";
+
+class CLegalBrowser : public CHL2SBLuaHTML
+{
+public:
+  CLegalBrowser(Panel *parent, bool project)
+    : CHL2SBLuaHTML(parent, "LegalBrowser", LGameUI), m_project(project)
+  {
+    m_openLinksExternally = true;
+    if (!project)
+      m_creditsMode = true;
+    if (m_cef)
+      s_htmlCefAPI->navigate(m_cef, project ? kProjectURL : CreditsURL());
+  }
+
+  // Neither page participates in the menu's Lua/JavaScript bridge.
+  bool HandlePrivateCEFEvent(const HtmlEvent &event) override
+  {
+    if (!m_project) {
+      if (event.type == HTML_EVENT_JS_CALL) {
+        s_htmlCefAPI->reply(m_cef, event.id, "[]");
+        return true;
+      }
+      return false;
+    }
+    const char *value = event.a ? event.a : "";
+    if (event.type == HTML_EVENT_ASSET_REQUEST) {
+      s_htmlCefAPI->asset_reply(m_cef, event.id, 404, "text/plain", NULL, 0);
+    } else if (event.type == HTML_EVENT_JS_CALL) {
+      s_htmlCefAPI->reply(m_cef, event.id, "[]");
+    } else if (event.type == HTML_EVENT_NAV_REQUEST) {
+      s_htmlCefAPI->reply(m_cef, event.id, IsWebURL(value) ? "true" : "false");
+    }
+    return true;
+  }
+
+private:
+  bool m_project;
+};
+
+class CLegalBrowserFrame : public vgui::Frame
+{
+  DECLARE_CLASS_SIMPLE(CLegalBrowserFrame, vgui::Frame);
+
+public:
+  CLegalBrowserFrame(Panel *parent, bool project)
+    : Frame(parent, "LegalBrowserFrame", false)
+  {
+    SetDeleteSelfOnClose(true);
+    SetSizeable(true);
+    SetMaximizeButtonVisible(true);
+    SetTitle(project ? "Open gmod project" : "Chromium Embedded Framework Credits", false);
+    int wide, tall;
+    surface()->GetScreenSize(wide, tall);
+    if (project) {
+      SetSize(wide * 3 / 4, tall * 3 / 4);
+      MoveToCenterOfScreen();
+    } else {
+      SetBounds(16, 16, MIN(720, wide - 32), MIN(400, tall - 32));
+    }
+    m_browser = new CLegalBrowser(this, project);
+  }
+
+  MESSAGE_FUNC(OnMaximize, "Maximize")
+  {
+    if (!m_fullscreen) {
+      GetBounds(m_restoreX, m_restoreY, m_restoreW, m_restoreH);
+      int sw = 0, sh = 0;
+      surface()->GetScreenSize(sw, sh);
+      SetBounds(0, 0, sw, sh);
+      m_fullscreen = true;
+    } else {
+      SetBounds(m_restoreX, m_restoreY, m_restoreW, m_restoreH);
+      m_fullscreen = false;
+    }
+    InvalidateLayout();
+  }
+
+  void PerformLayout() override
+  {
+    Frame::PerformLayout();
+    if (m_browser.Get()) {
+      int x, y, wide, tall;
+      GetClientArea(x, y, wide, tall);
+      m_browser->SetBounds(x, y, wide, tall);
+    }
+  }
+
+  bool HasBrowser() { return m_browser.Get() && m_browser->m_cef != NULL; }
+
+private:
+  DHANDLE<CLegalBrowser> m_browser;
+  bool m_fullscreen = false;
+  int m_restoreX = 0, m_restoreY = 0, m_restoreW = 0, m_restoreH = 0;
+};
+
+CON_COMMAND(hl2sb_legal_browser, "Open the Chromium credits or Open gmod project page")
+{
+  if (args.ArgC() != 2) return;
+  const bool project = !Q_stricmp(args[1], "project");
+  if (!project && Q_stricmp(args[1], "credits")) return;
+  Panel *root = VGui_GetGameUIPanel();
+  if (root && LGameUI && HL2SB_UseCEF() && HL2SB_InitializeCEF()) {
+    CLegalBrowserFrame *frame = new CLegalBrowserFrame(root, project);
+    if (frame->HasBrowser()) {
+      frame->Activate();
+      return;
+    }
+    frame->MarkForDeletion();
+  }
+  char path[MAX_PATH];
+  if (project)
+    vgui::system()->ShellExecute("open", kProjectURL);
+  else if (filesystem->RelativePathToFullPath("bin/chromium/CREDITS.html", "BASE_PATH", path, sizeof(path), FILTER_CULLPACK))
+    vgui::system()->ShellExecute("open", path);
+}
+
 // This view has no registered JavaScript functions or RunLua handler. Its
 // stock page only receives data from the loading session.
 class CHL2SBMapLoadingHTML : public CHL2SBLuaHTML
@@ -3877,11 +4102,59 @@ public:
   explicit CHL2SBMapLoadingHTML(lua_State *state)
     : CHL2SBLuaHTML(NULL, "HL2SBMapLoadingBrowser", state)
   {
-    MakePopup(false, false);
+    SetVisible(false);
     SetMouseInputEnabled(false);
     SetKeyBoardInputEnabled(false);
-    SetVisible(false);
     FitScreen();
+    if (m_cef) {
+      int width, height;
+      GetSize(width, height);
+      s_htmlCefAPI->view_resize(m_cef, width, height);
+      LoadURL("asset://garrysmod/html/loading.html");
+    }
+  }
+
+  void Prepare()
+  {
+    // A hidden panel gets no normal Think traversal. Keep this bounded
+    // in case the command is cancelled or the selected map was removed.
+    m_prepareUntil = Plat_FloatTime() + 2.0;
+    ivgui()->AddTickSignal(GetVPanel(), 0);
+  }
+
+  void OnTick() override
+  {
+    if (!m_prepareUntil) return;
+    if (!Live() || Plat_FloatTime() >= m_prepareUntil) {
+      CancelPrepare();
+      return;
+    }
+    if (m_loading || !m_servoTexture)
+      OnThink();
+  }
+
+  void CancelPrepare()
+  {
+    m_prepareUntil = 0.0;
+    ivgui()->RemoveTickSignal(GetVPanel());
+    MarkForDeletion();
+  }
+
+  void BeginDisplay()
+  {
+    m_start = Plat_FloatTime();
+    if (m_prepareUntil) {
+      m_prepareUntil = 0.0;
+      ivgui()->RemoveTickSignal(GetVPanel());
+    }
+    MakePopup(false, false);
+    SetVisible(false);
+    SetMouseInputEnabled(false);
+    SetKeyBoardInputEnabled(false);
+    FitScreen();
+    // Console and changelevel loads may have no menu pre-roll.
+    if (!m_servoTexture)
+      s_htmlCefAPI->pump(s_htmlCefRuntime);
   }
 
   void Update(const HL2SBMapLoadingDetails &details, const char *status)
@@ -3953,11 +4226,52 @@ public:
     GetSize(width, height);
     surface()->DrawSetColor(30, 30, 30, 255);
     surface()->DrawFilledRect(0, 0, width, height);
-    if (!m_loading && m_servoTexture)
+    // As in menu/loading.lua, only dispatch JavaScript after loading.
+    // A DOM-ready frame can already be drawn while images are pending.
+    if ((m_cefDocumentReady || !m_loading) && m_servoTexture) {
       CHL2SBLuaHTML::Paint();
+      if (!m_painted) {
+        m_painted = true;
+        if (hl2sb_dev_msgs.GetBool())
+          Msg("[HL2SB] Loading page first paint %.1f ms after activation\n", (Plat_FloatTime() - m_start) * 1000.0);
+      }
+    }
   }
 
 private:
+  void UploadCEFFrame(const HtmlFrame &frame) override
+  {
+    // CEF and VGUI's native HTML path both use BGRA. Avoid converting
+    // every fullscreen pixel in the UI thread before uploading.
+    const unsigned char *pixels = frame.pixels;
+    const size_t rowBytes = static_cast<size_t>(frame.width) * 4;
+    if (frame.stride != rowBytes) {
+      m_servoPixels.resize(rowBytes * frame.height);
+      for (uint32_t y = 0; y < frame.height; ++y)
+        Q_memcpy(&m_servoPixels[rowBytes * y], pixels + static_cast<size_t>(y) * frame.stride, rowBytes);
+      pixels = &m_servoPixels[0];
+    }
+    if (!m_servoTexture || frame.width != m_cefTextureWidth || frame.height != m_cefTextureHeight) {
+      if (m_servoTexture) surface()->DeleteTextureByID(m_servoTexture);
+      m_servoTexture = surface()->CreateNewTextureID(true);
+      m_cefTextureWidth = frame.width;
+      m_cefTextureHeight = frame.height;
+      m_servoSequence = 0;
+    }
+    // The dirty rectangle only describes the most recent paint. If
+    // CEF produced multiple frames between pumps, upload the full one.
+    const HtmlRect *rect = frame.dirty_count == 1 ? frame.dirty_rects : NULL;
+    if (m_servoSequence && frame.sequence == m_servoSequence + 1 &&
+        rect && rect->x >= 0 && rect->y >= 0 && rect->width > 0 && rect->height > 0 &&
+        rect->x <= static_cast<int>(frame.width) - rect->width &&
+        rect->y <= static_cast<int>(frame.height) - rect->height) {
+      surface()->DrawUpdateRegionTextureRGBA(m_servoTexture, rect->x, rect->y, pixels,
+          rect->width, rect->height, IMAGE_FORMAT_BGRA8888);
+    } else {
+      surface()->DrawSetTextureRGBAEx(m_servoTexture, pixels, frame.width, frame.height, IMAGE_FORMAT_BGRA8888);
+    }
+  }
+
   static void AppendString(std::string &script, const char *value)
   {
     static const char hex[] = "0123456789abcdef";
@@ -3990,27 +4304,64 @@ private:
   }
 
   std::string m_mapName, m_status, m_details, m_progress, m_downloads;
+  uint32_t m_cefTextureWidth = 0, m_cefTextureHeight = 0;
+  double m_prepareUntil = 0.0, m_start = 0.0;
+  bool m_painted = false;
   int m_filesTotal = -1;
   int m_filesNeeded = -1;
 };
 
 DHANDLE<CHL2SBMapLoadingHTML> s_mapLoadingHTML;
+DHANDLE<CHL2SBMapLoadingHTML> s_preparedLoadingHTML;
+
+CHL2SBMapLoadingHTML *NewMapLoadingBrowser(lua_State *state)
+{
+  if (!state || !HL2SB_UseCEF() || !filesystem->FileExists("html/loading.html", "GAME") ||
+      !HL2SB_InitializeCEF())
+    return NULL;
+  CHL2SBMapLoadingHTML *panel = new CHL2SBMapLoadingHTML(state);
+  if (!panel->m_cef) {
+    delete panel;
+    return NULL;
+  }
+  return panel;
+}
 }
 #endif
+
+void HL2SB_PrewarmMapLoadingBrowser(lua_State *state)
+{
+#if HL2SB_DESKTOP_CEF
+  if (s_mapLoadingHTML.Get() || s_preparedLoadingHTML.Get()) return;
+  if (CHL2SBMapLoadingHTML *panel = NewMapLoadingBrowser(state)) {
+    s_preparedLoadingHTML = panel;
+    panel->Prepare();
+  }
+#endif
+}
+
+void HL2SB_CancelMapLoadingPrewarm()
+{
+#if HL2SB_DESKTOP_CEF
+  CHL2SBMapLoadingHTML *panel = s_preparedLoadingHTML.Get();
+  s_preparedLoadingHTML = NULL;
+  if (panel && !panel->IsMarkedForDeletion()) panel->CancelPrepare();
+#endif
+}
 
 vgui::VPANEL HL2SB_CreateMapLoadingBrowser(lua_State *state)
 {
 #if HL2SB_DESKTOP_CEF
-  if (!state || !HL2SB_UseCEF() || !filesystem->FileExists("html/loading.html", "GAME") ||
-      !HL2SB_InitializeCEF())
-    return 0;
-  CHL2SBMapLoadingHTML *panel = new CHL2SBMapLoadingHTML(state);
-  if (!panel->m_cef) {
-    delete panel;
-    return 0;
+  CHL2SBMapLoadingHTML *panel = s_preparedLoadingHTML.Get();
+  if (panel && (panel->IsMarkedForDeletion() || panel->m_lua_State != state || !HL2SB_UseCEF())) {
+    HL2SB_CancelMapLoadingPrewarm();
+    panel = NULL;
   }
+  s_preparedLoadingHTML = NULL;
+  if (!panel) panel = NewMapLoadingBrowser(state);
+  if (!panel) return 0;
   s_mapLoadingHTML = panel;
-  panel->LoadURL("asset://garrysmod/html/loading.html");
+  panel->BeginDisplay();
   return panel->GetVPanel();
 #else
   return 0;
@@ -4063,6 +4414,25 @@ int HL2SB_LuaCreateHTML(lua_State *L)
   CHL2SBLuaHTML *panel = new CHL2SBLuaHTML(luaL_optpanel(L, 1, root), luaL_optstring(L, 2, "HTML"), L);
   lua_pushpanel(L, panel);
   return 1;
+}
+
+int HL2SB_LuaCreateChromium(lua_State *L)
+{
+  Panel *root = L == LGameUI ? VGui_GetGameUIPanel() : VGui_GetClientLuaRootPanel();
+  CHL2SBLuaHTML *panel = new CHL2SBLuaHTML(luaL_optpanel(L, 1, root), luaL_optstring(L, 2, "Chromium"), L);
+  if (!panel->HasLiveBackend()) {
+    panel->MarkForDeletion();
+    lua_pushnil(L);
+    return 1;
+  }
+  lua_pushpanel(L, panel);
+  return 1;
+}
+
+static int Panel_HTMLSetOpenLinksExternally(lua_State *L) {
+  if (CHL2SBLuaHTML *p = dynamic_cast<CHL2SBLuaHTML *>(luaL_checkpanel(L, 1)))
+    p->SetOpenLinksExternally(lua_toboolean(L, 2) != 0);
+  return 0;
 }
 
 static int Panel_HTMLOpenURL(lua_State *L) {
@@ -4147,6 +4517,7 @@ static const luaL_Reg Panelmeta[] = {
   {"SelectAll", Panel_SelectAll},
   {"SetDrawLanguageID", Panel_SetDrawLanguageID},
   {"OpenURL", Panel_HTMLOpenURL},
+  {"SetOpenLinksExternally", Panel_HTMLSetOpenLinksExternally},
   {"RunJavascript", Panel_HTMLJavascript},
   {"IsLoading", Panel_HTMLIsLoading},
   {"NewObject", Panel_HTMLNewObject},

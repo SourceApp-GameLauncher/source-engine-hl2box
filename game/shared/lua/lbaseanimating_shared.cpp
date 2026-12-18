@@ -26,10 +26,19 @@
 #include "luasrclib.h"
 #include "mathlib/lvector.h"
 #include "lbaseentity_shared.h"
+#include "baseviewmodel_shared.h"
+#include "basecombatweapon_shared.h"
 #include "animation.h"
+#include "bone_setup.h"
+#include "vstdlib/random.h"
+#include <limits.h>
 #ifdef CLIENT_DLL
 #include "c_baseanimatingoverlay.h"
+#include "c_baseflex.h"
 #include "lc_baseanimating.h"
+#if defined( HL2MP )
+#include "hl2mp/c_hl2mp_player.h"
+#endif
 #else
 #include "BaseAnimatingOverlay.h"
 #include "lbaseanimating.h"
@@ -61,23 +70,53 @@ int HL2SB_EntitySetLightingOriginEntity( lua_State *L )
 }
 #endif
 
-LUA_BINDING_BEGIN( CBaseAnimating, GetHitBoxBone, "class", "Gets the bone associated with a hitbox." )
+static mstudiohitboxset_t *LuaHitBoxSet( lua_State *L, int *box )
 {
     lua_CBaseEntity *entity = luaL_checkentity( L, 1 );
     lua_CBaseAnimating *animating = entity->GetBaseAnimating();
-    if ( !animating || entity->IsMarkedForDeletion() ) return 0;
+    if ( !animating || entity->IsMarkedForDeletion() ) return NULL;
     CStudioHdr *header = animating->GetModelPtr();
-    if ( !header ) return 0;
+    if ( !header ) return NULL;
 
-    const double boxValue = luaL_checknumber( L, 2 );
-    const double setValue = luaL_checknumber( L, 3 );
-    if ( !( boxValue > -2147483649.0 && boxValue < 2147483648.0 ) ||
-         !( setValue > -2147483649.0 && setValue < 2147483648.0 ) ) return 0;
-    const int box = (int)boxValue;
-    const int set = (int)setValue;
-    if ( set < 0 || set >= header->numhitboxsets() || box < 0 ) return 0;
-    mstudiohitboxset_t *hitboxSet = header->pHitboxSet( set );
-    if ( !hitboxSet || box >= hitboxSet->numhitboxes ) return 0;
+    const double boxValue = box ? luaL_checknumber( L, 2 ) : 0;
+    const double setValue = luaL_checknumber( L, box ? 3 : 2 );
+    const int count = header->numhitboxsets();
+    if ( count <= 0 || !( setValue > -1 && setValue < count ) )
+        return NULL;
+    mstudiohitboxset_t *hitboxSet = header->pHitboxSet( (int)setValue );
+    if ( box ) {
+        if ( !hitboxSet || hitboxSet->numhitboxes <= 0 ||
+             !( boxValue > -1 && boxValue < hitboxSet->numhitboxes ) ) return NULL;
+        *box = (int)boxValue;
+    }
+    return hitboxSet;
+}
+
+LUA_BINDING_BEGIN( CBaseAnimating, GetHitBoxCount, "class", "Gets the hitbox count in a model hitbox set." )
+{
+    mstudiohitboxset_t *set = LuaHitBoxSet( L, NULL );
+    lua_pushnumber( L, set ? set->numhitboxes : 0 );
+    return 1;
+}
+LUA_BINDING_END( "number", "Hitbox count" )
+
+LUA_BINDING_BEGIN( CBaseAnimating, GetHitBoxBounds, "class", "Gets hitbox bounds in bone space." )
+{
+    int box;
+    mstudiohitboxset_t *set = LuaHitBoxSet( L, &box );
+    if ( !set ) return 0;
+    const mstudiobbox_t *bounds = set->pHitbox( box );
+    lua_pushvector( L, bounds->bbmin );
+    lua_pushvector( L, bounds->bbmax );
+    return 2;
+}
+LUA_BINDING_END( "Vector, Vector", "Minimum and maximum bounds" )
+
+LUA_BINDING_BEGIN( CBaseAnimating, GetHitBoxBone, "class", "Gets the bone associated with a hitbox." )
+{
+    int box;
+    mstudiohitboxset_t *hitboxSet = LuaHitBoxSet( L, &box );
+    if ( !hitboxSet ) return 0;
     lua_pushnumber( L, hitboxSet->pHitbox( box )->bone );
     return 1;
 }
@@ -120,6 +159,36 @@ static lua_CBaseAnimating *HL2SB_AnimatingArg (lua_State *L, int narg) {
     lua_CBaseEntity *pEntity = lua_toentity(L, narg);
     return (pEntity != NULL) ? pEntity->GetBaseAnimating() : NULL;
 }
+
+LUA_BINDING_BEGIN( CBaseAnimating, GetSequenceMoveDist, "class", "Gets the distance travelled over a sequence." )
+{
+    lua_CBaseEntity *pEntity = luaL_checkentity( L, 1 );
+    lua_CBaseAnimating *pAnimating = pEntity && !pEntity->IsMarkedForDeletion() ? pEntity->GetBaseAnimating() : NULL;
+    float flDistance = 0.0f;
+    if ( pAnimating )
+    {
+        const double flSequence = luaL_checknumber( L, 2 );
+        CStudioHdr *pHdr = pAnimating->GetModelPtr();
+        if ( pHdr && pHdr->SequencesAvailable() && flSequence >= 0 && flSequence < pHdr->GetNumSeq() )
+            flDistance = pAnimating->GetSequenceMoveDist( pHdr, (int)flSequence );
+    }
+    lua_pushnumber( L, flDistance );
+    return 1;
+}
+LUA_BINDING_END( "number", "Sequence movement distance" )
+
+#ifndef CLIENT_DLL
+LUA_BINDING_BEGIN( CBaseAnimating, GetGroundSpeedVelocity, "class", "Gets the ground velocity of the entity." )
+{
+    lua_CBaseAnimating *pAnimating = HL2SB_AnimatingArg( L, 1 );
+    if ( !pAnimating )
+        return 0;
+
+    lua_pushvector( L, pAnimating->GetGroundSpeedVelocity() );
+    return 1;
+}
+LUA_BINDING_END( "Vector", "Ground speed velocity" )
+#endif
 
 LUA_BINDING_BEGIN( CBaseAnimating, GetSequenceInfo, "class", "Gets a model sequence descriptor." )
 {
@@ -215,7 +284,7 @@ static LuaAnimationLayer *GetLuaAnimationLayer( CBaseAnimatingOverlay *overlay, 
     if ( layer >= overlay->GetNumAnimOverlays() )
         return NULL;
     LuaAnimationLayer *result = overlay->GetAnimOverlay( layer );
-    return result->m_nOrder >= 0 && result->m_nOrder < CBaseAnimatingOverlay::MAX_OVERLAYS ? result : NULL;
+    return result && result->m_nOrder >= 0 && result->m_nOrder < CBaseAnimatingOverlay::MAX_OVERLAYS ? result : NULL;
 #else
     return overlay->IsValidLayer( layer ) ? overlay->GetAnimOverlay( layer ) : NULL;
 #endif
@@ -354,6 +423,40 @@ LUA_BINDING_BEGIN( CBaseAnimating, SetLayerCycle, "class", "Sets the current ani
         layer->m_flCycle = cycle;
 #else
         overlay->SetLayerCycle( (int)index, cycle );
+#endif
+    return 0;
+}
+LUA_BINDING_END()
+
+LUA_BINDING_BEGIN( CBaseAnimating, SetLayerBlendIn, "class", "Sets the layer blend-in fraction." )
+{
+    CBaseAnimatingOverlay *overlay = CheckLuaAnimationOverlay( L );
+    const int index = GetLuaAnimationLayerIndex( L );
+    LuaAnimationLayer *layer = GetLuaAnimationLayer( overlay, index );
+    if ( !layer )
+        return 0;
+    const float blend = luaL_checknumber( L, 3 );
+#ifdef CLIENT_DLL
+    layer->m_flBlendIn = blend;
+#else
+    overlay->SetLayerBlendIn( index, blend );
+#endif
+    return 0;
+}
+LUA_BINDING_END()
+
+LUA_BINDING_BEGIN( CBaseAnimating, SetLayerBlendOut, "class", "Sets the layer blend-out fraction." )
+{
+    CBaseAnimatingOverlay *overlay = CheckLuaAnimationOverlay( L );
+    const int index = GetLuaAnimationLayerIndex( L );
+    LuaAnimationLayer *layer = GetLuaAnimationLayer( overlay, index );
+    if ( !layer )
+        return 0;
+    const float blend = luaL_checknumber( L, 3 );
+#ifdef CLIENT_DLL
+    layer->m_flBlendOut = blend;
+#else
+    overlay->SetLayerBlendOut( index, blend );
 #endif
     return 0;
 }
@@ -962,6 +1065,421 @@ LUA_BINDING_BEGIN( CBaseAnimating, GetSequences, "class", "Get all sequences the
 }
 LUA_BINDING_END( "table", "The sequences" )
 
+
+LUA_BINDING_BEGIN( CBaseAnimating, GetRagdollOwner, "class", "Gets the entity a client ragdoll came from." )
+{
+    lua_CBaseEntity *pEntity = luaL_checkentity( L, 1 );
+    lua_CBaseEntity *pOwner = NULL;
+#ifdef CLIENT_DLL
+    if ( pEntity && !pEntity->IsMarkedForDeletion() )
+    {
+        C_ClientRagdoll *pRagdoll = dynamic_cast<C_ClientRagdoll *>( pEntity );
+        if ( pRagdoll )
+            pOwner = pRagdoll->OPGM_GetRagdollSource();
+#if defined( HL2MP )
+        else
+        {
+            C_HL2MPRagdoll *pPlayerRagdoll = dynamic_cast<C_HL2MPRagdoll *>( pEntity );
+            if ( pPlayerRagdoll )
+                pOwner = pPlayerRagdoll->OPGM_GetRagdollSource();
+        }
+#endif
+    }
+    if ( pOwner && pOwner->IsMarkedForDeletion() )
+        pOwner = NULL;
+#else
+    // The reference server method returns NULL, even for a valid entity.
+    (void)pEntity;
+#endif
+    lua_pushentity( L, pOwner );
+    return 1;
+}
+LUA_BINDING_END( "Entity", "Ragdoll source or NULL" )
+
+LUA_BINDING_BEGIN( CBaseAnimating, ViewModelIndex, "class", "Gets the index of a player viewmodel." )
+{
+    lua_CBaseEntity *pEntity = luaL_checkentity( L, 1 );
+    CBaseViewModel *pViewModel = pEntity && !pEntity->IsMarkedForDeletion() ?
+        dynamic_cast<CBaseViewModel *>( pEntity ) : NULL;
+    if ( !pViewModel )
+        return 0;
+    lua_pushnumber( L, pViewModel->ViewModelIndex() );
+    return 1;
+}
+LUA_BINDING_END( "number", "Viewmodel index" )
+
+static CBaseCombatWeapon *OPGM_GetActiveEntityWeapon( lua_State *L )
+{
+    lua_CBaseEntity *pEntity = luaL_checkentity( L, 1 );
+    auto *pCharacter = pEntity && !pEntity->IsMarkedForDeletion() ?
+        pEntity->MyCombatCharacterPointer() : NULL;
+    CBaseCombatWeapon *pWeapon = pCharacter ? pCharacter->GetActiveWeapon() : NULL;
+    return pWeapon && !pWeapon->IsMarkedForDeletion() ? pWeapon : NULL;
+}
+
+LUA_BINDING_BEGIN( CBaseAnimating, Weapon_SetActivity, "class", "Sets the activity of the entity's active weapon." )
+{
+    CBaseCombatWeapon *pWeapon = OPGM_GetActiveEntityWeapon( L );
+    if ( !pWeapon )
+        return 0;
+    const double activity = luaL_checknumber( L, 2 );
+    const double duration = luaL_checknumber( L, 3 );
+    if ( activity >= INT_MIN && activity <= INT_MAX &&
+         duration >= -FLT_MAX && duration <= FLT_MAX )
+        pWeapon->SetActivity( (Activity)(int)activity, (float)duration );
+    return 0;
+}
+LUA_BINDING_END( "", "" )
+
+LUA_BINDING_BEGIN( CBaseAnimating, Weapon_TranslateActivity, "class", "Translates an activity through the active weapon." )
+{
+    CBaseCombatWeapon *pWeapon = OPGM_GetActiveEntityWeapon( L );
+    if ( !pWeapon )
+        return 0;
+    const double activity = luaL_checknumber( L, 2 );
+    if ( !( activity >= INT_MIN && activity <= INT_MAX ) )
+        return luaL_argerror( L, 2, "activity out of range" );
+    lua_pushnumber( L, pWeapon->ActivityOverride( (Activity)(int)activity, NULL ) );
+    return 1;
+}
+LUA_BINDING_END( "number", "Translated activity" )
+
+#ifdef CLIENT_DLL
+LUA_BINDING_BEGIN( CBaseAnimating, SetupPhonemeMappings, "class", "Sets a flex entity's phoneme file prefix." )
+{
+    lua_CBaseEntity *pEntity = luaL_checkentity( L, 1 );
+    C_BaseFlex *pFlex = pEntity && !pEntity->IsMarkedForDeletion() ?
+        dynamic_cast<C_BaseFlex *>( pEntity ) : NULL;
+    if ( !pFlex )
+        return 0;
+    size_t length = 0;
+    const char *pRoot = luaL_checklstring( L, 2, &length );
+    if ( length != Q_strlen( pRoot ) || pRoot[0] == '/' || pRoot[0] == '\\' ||
+         Q_strstr( pRoot, ".." ) || strchr( pRoot, ':' ) )
+        return luaL_argerror( L, 2, "expected a phoneme prefix relative to expressions/" );
+    pFlex->SetupMappings( pRoot );
+    return 0;
+}
+LUA_BINDING_END( "", "" )
+#endif
+
+static lua_CBaseAnimating *OPGM_GetStudioEntity( lua_State *L )
+{
+    lua_CBaseEntity *pEntity = luaL_checkentity( L, 1 );
+    return pEntity && !pEntity->IsMarkedForDeletion() ? pEntity->GetBaseAnimating() : NULL;
+}
+
+LUA_BINDING_BEGIN( CBaseAnimating, GetAnimCount, "class", "Gets the number of animation descriptors." )
+{
+    lua_CBaseAnimating *pAnimating = OPGM_GetStudioEntity( L );
+    CStudioHdr *pHdr = pAnimating ? pAnimating->GetModelPtr() : NULL;
+    if ( !pHdr || !pHdr->IsValid() )
+        return 0;
+    const virtualmodel_t *pVirtual = pHdr->GetVirtualModel();
+    lua_pushnumber( L, pVirtual ? pVirtual->m_anim.Count() : pHdr->GetRenderHdr()->numlocalanim );
+    return 1;
+}
+LUA_BINDING_END( "number", "Animation count" )
+
+static const mstudiobone_t *OPGM_GetStudioBone( lua_State *L )
+{
+    lua_CBaseAnimating *pAnimating = OPGM_GetStudioEntity( L );
+    CStudioHdr *pHdr = pAnimating ? pAnimating->GetModelPtr() : NULL;
+    if ( !pHdr || !pHdr->IsValid() )
+        return NULL;
+    const double index = luaL_checknumber( L, 2 );
+    return index > -1 && index < pHdr->numbones() ? pHdr->pBone( (int)index ) : NULL;
+}
+
+LUA_BINDING_BEGIN( CBaseAnimating, GetBoneContents, "class", "Gets the contents flags for a bone." )
+{
+    const mstudiobone_t *pBone = OPGM_GetStudioBone( L );
+    lua_pushnumber( L, pBone ? pBone->contents : 0 );
+    return 1;
+}
+LUA_BINDING_END( "number", "Bone contents flags" )
+
+LUA_BINDING_BEGIN( CBaseAnimating, GetBoneSurfaceProp, "class", "Gets the surface property of a bone." )
+{
+    const mstudiobone_t *pBone = OPGM_GetStudioBone( L );
+    if ( pBone )
+        lua_pushstring( L, pBone->pszSurfaceProp() );
+    else
+        lua_pushnumber( L, 0 );
+    return 1;
+}
+LUA_BINDING_END( "string or number", "Bone surface name or zero" )
+
+LUA_BINDING_BEGIN( CBaseAnimating, GetBoneController, "class", "Gets a decoded bone controller value." )
+{
+    lua_CBaseAnimating *pAnimating = OPGM_GetStudioEntity( L );
+    CStudioHdr *pHdr = pAnimating ? pAnimating->GetModelPtr() : NULL;
+    if ( !pHdr || !pHdr->IsValid() )
+        return 0;
+    const double index = luaL_checknumber( L, 2 );
+    if ( !( index > -1 && index < MAXSTUDIOBONECTRLS ) )
+    {
+        lua_pushnumber( L, 0 );
+        return 1;
+    }
+#ifdef CLIENT_DLL
+    float controllers[MAXSTUDIOBONECTRLS];
+    pAnimating->GetBoneControllers( controllers );
+    lua_pushnumber( L, Studio_GetController( pHdr, (int)index, controllers[(int)index] ) );
+#else
+    lua_pushnumber( L, pAnimating->GetBoneController( (int)index ) );
+#endif
+    return 1;
+}
+LUA_BINDING_END( "number", "Controller value" )
+
+LUA_BINDING_BEGIN( CBaseAnimating, GetHitBoxGroupCount, "class", "Gets the model hitbox-set count." )
+{
+    lua_CBaseAnimating *pAnimating = OPGM_GetStudioEntity( L );
+    CStudioHdr *pHdr = pAnimating ? pAnimating->GetModelPtr() : NULL;
+    lua_pushnumber( L, pHdr && pHdr->IsValid() ? pHdr->numhitboxsets() : 0 );
+    return 1;
+}
+LUA_BINDING_END( "number", "Hitbox-set count" )
+
+LUA_BINDING_BEGIN( CBaseAnimating, GetHitBoxHitGroup, "class", "Gets a hitbox's damage group." )
+{
+    int box;
+    mstudiohitboxset_t *pSet = LuaHitBoxSet( L, &box );
+    if ( !pSet )
+        return 0;
+    lua_pushnumber( L, pSet->pHitbox( box )->group );
+    return 1;
+}
+LUA_BINDING_END( "number", "Hit group" )
+
+static CStudioHdr *OPGM_GetStudioSequence( lua_State *L, lua_CBaseAnimating *pAnimating, int &iSequence )
+{
+    const double index = luaL_checknumber( L, 2 );
+    CStudioHdr *pHdr = pAnimating ? pAnimating->GetModelPtr() : NULL;
+    if ( !pHdr || !pHdr->IsValid() || !pHdr->SequencesAvailable() || !( index > -1 && index < pHdr->GetNumSeq() ) )
+        return NULL;
+    iSequence = (int)index;
+    return pHdr;
+}
+
+static const float *OPGM_GetStudioPose( lua_CBaseAnimating *pAnimating, CStudioHdr *pHdr, float *pPose )
+{
+#ifdef CLIENT_DLL
+    pAnimating->GetPoseParameters( pHdr, pPose );
+    return pPose;
+#else
+    return pAnimating->GetPoseParameterArray();
+#endif
+}
+
+LUA_BINDING_BEGIN( CBaseAnimating, GetSequenceMovement, "class", "Gets root motion between two sequence cycles." )
+{
+    lua_CBaseAnimating *pAnimating = OPGM_GetStudioEntity( L );
+    if ( !pAnimating )
+        return 0;
+
+    int iSequence;
+    CStudioHdr *pHdr = OPGM_GetStudioSequence( L, pAnimating, iSequence );
+    const double from = luaL_optnumber( L, 3, 0 );
+    const double to = luaL_optnumber( L, 4, 1 );
+    float pose[MAXSTUDIOPOSEPARAM];
+    Vector movement;
+    QAngle rotation;
+    // Native animation movement factors whole cycles through an integer.
+    const bool bMoved = pHdr && from > -2147483647.0 && from < 2147483520.0 &&
+        to > -2147483647.0 && to < 2147483520.0 &&
+        Studio_SeqMovement( pHdr, iSequence, (float)from, (float)to,
+            OPGM_GetStudioPose( pAnimating, pHdr, pose ), movement, rotation );
+    lua_pushboolean( L, bMoved );
+    if ( !bMoved )
+        return 1;
+    lua_pushvector( L, movement );
+    lua_pushangle( L, rotation );
+    return 3;
+}
+LUA_BINDING_END( "boolean, Vector, Angle", "Whether movement was found and its displacement and rotation" )
+
+LUA_BINDING_BEGIN( CBaseAnimating, GetSequenceVelocity, "class", "Gets root-motion velocity at a sequence cycle." )
+{
+    lua_CBaseAnimating *pAnimating = OPGM_GetStudioEntity( L );
+    Vector velocity( 0, 0, 0 );
+    if ( pAnimating )
+    {
+        int iSequence;
+        CStudioHdr *pHdr = OPGM_GetStudioSequence( L, pAnimating, iSequence );
+        const double cycle = luaL_checknumber( L, 3 );
+        if ( pHdr && cycle > -2147483647.0 && cycle < 2147483520.0 )
+        {
+            float pose[MAXSTUDIOPOSEPARAM];
+            Studio_SeqVelocity( pHdr, iSequence, (float)cycle,
+                OPGM_GetStudioPose( pAnimating, pHdr, pose ), velocity );
+        }
+    }
+    lua_pushvector( L, velocity );
+    return 1;
+}
+LUA_BINDING_END( "Vector", "Sequence velocity" )
+
+LUA_BINDING_BEGIN( CBaseAnimating, GetModelContents, "class", "Gets the model contents flags." )
+{
+    lua_CBaseEntity *pEntity = luaL_checkentity( L, 1 );
+    const int contents = modelinfo && pEntity && !pEntity->IsMarkedForDeletion() && pEntity->GetModel() ?
+        modelinfo->GetModelContents( pEntity->GetModelIndex() ) : 0;
+    lua_pushnumber( L, contents );
+    return 1;
+}
+LUA_BINDING_END( "number", "Model contents flags" )
+
+LUA_BINDING_BEGIN( CBaseAnimating, SelectWeightedSequenceSeeded, "class", "Selects a weighted activity sequence using an explicit seed." )
+{
+    lua_CBaseAnimating *pAnimating = OPGM_GetStudioEntity( L );
+    if ( !pAnimating )
+        return 0;
+
+    const double activity = luaL_checknumber( L, 2 );
+    const double seed = luaL_checknumber( L, 3 );
+    if ( !( activity >= 0 && activity <= INT_MAX ) )
+        return luaL_argerror( L, 2, "invalid activity" );
+    if ( !( seed > INT_MIN && seed <= INT_MAX ) )
+        return luaL_argerror( L, 3, "seed out of range" );
+
+    CStudioHdr *pHdr = pAnimating->GetModelPtr();
+    int sequence = -1;
+    if ( pHdr && pHdr->IsValid() && pHdr->SequencesAvailable() )
+    {
+        const int iActivity = (int)activity;
+        const int current = pAnimating->GetSequence();
+        const int count = pHdr->GetNumSeq();
+        int64 total = 0;
+        for ( int i = 0; i < count; ++i )
+        {
+            int weight = 0;
+            if ( ::GetSequenceActivity( pHdr, i, &weight ) != iActivity )
+                continue;
+            if ( i == current && weight < 0 )
+            {
+                sequence = i;
+                break;
+            }
+            total += weight < 0 ? -(int64)weight : weight;
+        }
+
+        if ( sequence < 0 && total > 0 && total <= INT_MAX )
+        {
+            // Match the native weighted order without reseeding the shared random stream.
+            CUniformRandomStream random;
+            random.SetSeed( (int)seed );
+            int64 slot = random.RandomInt( 0, (int)total - 1 );
+            for ( int i = 0; i < count; ++i )
+            {
+                int weight = 0;
+                if ( ::GetSequenceActivity( pHdr, i, &weight ) != iActivity )
+                    continue;
+                slot -= weight < 0 ? -(int64)weight : weight;
+                if ( slot < 0 )
+                {
+                    sequence = i;
+                    break;
+                }
+            }
+        }
+    }
+    lua_pushnumber( L, sequence );
+    return 1;
+}
+LUA_BINDING_END( "number", "Sequence index or -1" )
+
+LUA_BINDING_BEGIN( CBaseAnimating, IsValidLayer, "class", "Checks whether an animation layer is active." )
+{
+    CBaseAnimatingOverlay *pOverlay = CheckLuaAnimationOverlay( L );
+    const int layer = GetLuaAnimationLayerIndex( L );
+    lua_pushboolean( L, GetLuaAnimationLayer( pOverlay, layer ) != NULL );
+    return 1;
+}
+LUA_BINDING_END( "boolean", "Whether the layer is active" )
+
+#ifndef CLIENT_DLL
+LUA_BINDING_BEGIN( CBaseAnimating, GetSequenceMoveYaw, "class", "Gets yaw rotation over the sequence." )
+{
+    lua_CBaseAnimating *pAnimating = OPGM_GetStudioEntity( L );
+    int iSequence;
+    CStudioHdr *pHdr = OPGM_GetStudioSequence( L, pAnimating, iSequence );
+    lua_pushnumber( L, pHdr ? pAnimating->GetSequenceMoveYaw( iSequence ) : 0 );
+    return 1;
+}
+LUA_BINDING_END( "number", "Sequence movement yaw" )
+
+LUA_BINDING_BEGIN( CBaseAnimating, AddLayeredSequence, "class", "Starts a sequence in an animation layer." )
+{
+    CBaseAnimatingOverlay *pOverlay = CheckLuaAnimationOverlay( L );
+    if ( !pOverlay )
+        return 0;
+    int iSequence;
+    CStudioHdr *pHdr = OPGM_GetStudioSequence( L, pOverlay, iSequence );
+    const double priority = luaL_checknumber( L, 3 );
+    lua_pushnumber( L, pHdr && priority >= INT_MIN && priority <= INT_MAX ?
+        pOverlay->AddLayeredSequence( iSequence, (int)priority ) : -1 );
+    return 1;
+}
+LUA_BINDING_END( "number", "Layer index" )
+
+LUA_BINDING_BEGIN( CBaseAnimating, FindGestureLayer, "class", "Finds a gesture layer by activity." )
+{
+    CBaseAnimatingOverlay *pOverlay = CheckLuaAnimationOverlay( L );
+    if ( !pOverlay )
+        return 0;
+    const double activity = luaL_checknumber( L, 2 );
+    lua_pushnumber( L, activity >= INT_MIN && activity <= INT_MAX ?
+        pOverlay->FindGestureLayer( (Activity)(int)activity ) : -1 );
+    return 1;
+}
+LUA_BINDING_END( "number", "Layer index or -1" )
+
+LUA_BINDING_BEGIN( CBaseAnimating, FindGestureSequenceLayer, "class", "Finds a gesture layer by sequence." )
+{
+    CBaseAnimatingOverlay *pOverlay = CheckLuaAnimationOverlay( L );
+    if ( !pOverlay )
+        return 0;
+    int iSequence;
+    if ( OPGM_GetStudioSequence( L, pOverlay, iSequence ) )
+    {
+        for ( int i = 0; i < pOverlay->GetNumAnimOverlays(); ++i )
+        {
+            CAnimationLayer *pLayer = pOverlay->IsValidLayer( i ) ? pOverlay->GetAnimOverlay( i ) : NULL;
+            if ( pLayer && !pLayer->IsKillMe() && pLayer->m_nSequence == iSequence )
+            {
+                lua_pushnumber( L, i );
+                return 1;
+            }
+        }
+    }
+    lua_pushnumber( L, -1 );
+    return 1;
+}
+LUA_BINDING_END( "number", "Layer index or -1" )
+
+LUA_BINDING_BEGIN( CBaseAnimating, RemoveLayer, "class", "Removes an animation layer." )
+{
+    CBaseAnimatingOverlay *pOverlay = CheckLuaAnimationOverlay( L );
+    const double layer = luaL_checknumber( L, 2 );
+    if ( GetLuaAnimationLayer( pOverlay, layer ) )
+        pOverlay->RemoveLayer( (int)layer, 0.2f, 0.0f );
+    return 0;
+}
+LUA_BINDING_END( "", "" )
+
+LUA_BINDING_BEGIN( CBaseAnimating, SetLayerAutokill, "class", "Sets whether a finished layer is automatically removed." )
+{
+    CBaseAnimatingOverlay *pOverlay = CheckLuaAnimationOverlay( L );
+    const double layer = luaL_checknumber( L, 2 );
+    const bool bAutokill = lua_toboolean( L, 3 ) != 0;
+    if ( GetLuaAnimationLayer( pOverlay, layer ) )
+        pOverlay->SetLayerAutokill( (int)layer, bAutokill );
+    return 0;
+}
+LUA_BINDING_END( "", "" )
+#endif
 
 /*
 ** Adds this file's bindings to the CBaseAnimating metatable that

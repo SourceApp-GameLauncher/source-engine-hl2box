@@ -59,6 +59,8 @@
 #include "inetchannelinfo.h"
 #include "icvar.h"
 #include "netadr.h"
+#include "client_factorylist.h"
+#include "engine/iserversinfo.h"
 #include "filesystem.h"
 #include "utlbuffer.h"
 #include "steam/steam_api.h"
@@ -146,8 +148,20 @@ EXPOSE_SINGLE_INTERFACE_GLOBALVAR( CHL2SBMenuLifecycle, IHL2SBMenuLifecycle,
 	HL2SB_MENU_LIFECYCLE_VERSION, s_MenuLifecycle );
 
 vgui::VPANEL HL2SB_CreateMapLoadingBrowser( lua_State *state );
+void HL2SB_PrewarmMapLoadingBrowser( lua_State *state );
+void HL2SB_CancelMapLoadingPrewarm();
 void HL2SB_UpdateMapLoadingBrowser( const HL2SBMapLoadingDetails &details, const char *status );
 void HL2SB_DestroyMapLoadingBrowser();
+
+// control.NewGame.js emits StartGame before its 200 ms settings timer.
+// Let CEF prepare the local loading document alongside that timer. The
+// engine still owns the visible loading session and the actual map name.
+static int HL2SB_MenuStartGame( lua_State *state )
+{
+	if ( state == LGameUI && !engine->IsDrawingLoadingImage() )
+		HL2SB_PrewarmMapLoadingBrowser( state );
+	return 0;
+}
 
 class CHL2SBMapLoadingBrowser : public IHL2SBMapLoadingBrowser
 {
@@ -361,7 +375,8 @@ static int HL2SB_StockMenuDocumentLoaded( lua_State *state )
 		lua_setfield( state, -3, "OnRemove" );
 		s_MenuOverrideActive = true;
 		gameUI->SetMainMenuOverride( panel->GetVPanel() );
-		DevMsg( "[HL2SB] HTML main menu loaded from %s\n", url );
+		if ( hl2sb_dev_msgs.GetBool() )
+			Msg( "[HL2SB] HTML main menu loaded from %s\n", url );
 	}
 	return 0;
 }
@@ -460,6 +475,20 @@ static bool HL2SB_LoadStockMainMenu( lua_State *state )
 		if ( luasrc_dofile( state, script ) != 0 )
 			return false;
 	}
+	const int top = lua_gettop( state );
+	lua_getglobal( state, "hook" );
+	if ( lua_istable( state, -1 ) )
+	{
+		lua_getfield( state, -1, "Add" );
+		if ( lua_isfunction( state, -1 ) )
+		{
+			lua_pushliteral( state, "StartGame" );
+			lua_pushliteral( state, "HL2SB_PrepareLoadingPage" );
+			lua_pushcfunction( state, HL2SB_MenuStartGame );
+			luasrc_pcall( state, 3, 0, 0 );
+		}
+	}
+	lua_settop( state, top );
 	return true;
 #endif
 }
@@ -537,6 +566,291 @@ static void HL2SB_InvalidateFavorites()
 static uint64 HL2SB_FavoriteKey( const netadr_t &adr )
 {
 	return ( (uint64)adr.GetPort() << 32 ) | (uint64)adr.GetIPHostByteOrder();
+}
+
+// The menu and the native browser share ServerList001. Copy engine replies
+// before returning to the packet loop; dispatch Lua only on the menu tick.
+namespace
+{
+IServersInfo *MenuServerBackend()
+{
+	factorylist_t factories = {};
+	FactoryList_Retrieve( factories );
+	return factories.appSystemFactory ? static_cast<IServersInfo *>(
+		factories.appSystemFactory( SERVERLIST_INTERFACE_VERSION, NULL ) ) : NULL;
+}
+
+void PushServerDetails( lua_State *state, const newgameserver_t &server )
+{
+	lua_pushinteger( state, server.m_nPing );
+	lua_pushstring( state, server.m_szServerName );
+	lua_pushstring( state, server.m_szGameDescription );
+	lua_pushstring( state, server.m_szMap );
+	lua_pushinteger( state, server.m_nPlayers );
+	lua_pushinteger( state, server.m_nMaxPlayers );
+	lua_pushinteger( state, server.m_nBotPlayers );
+	lua_pushinteger( state, server.m_bPassword ? 1 : 0 );
+	lua_pushinteger( state, 0 ); // last played
+	lua_pushstring( state, server.m_NetAdr.ToString() );
+	// The native info reply has no Workshop or GMod build metadata.
+	lua_pushstring( state, server.m_szGameDescription );
+	lua_pushliteral( state, "0" );
+	lua_pushboolean( state, 0 );
+	lua_pushinteger( state, 0 );
+	lua_pushinteger( state, 0 );
+	lua_pushliteral( state, "" );
+	lua_pushliteral( state, "" );
+}
+
+struct MenuServerList : IServerListResponse
+{
+	int query = LUA_NOREF;
+	int nextQuery = LUA_NOREF;
+	std::string nextType;
+	std::map<std::string, bool> received;
+	bool complete = false;
+	double deadline = 0;
+	std::vector<newgameserver_t> replies;
+	std::map<std::string, int> pending, pings;
+	std::map<std::string, bool> missing;
+
+	void ServerResponded( newgameserver_t &server ) override
+	{
+		if ( !received.emplace( server.m_NetAdr.ToString(), true ).second ) return;
+		replies.push_back( server );
+		missing.erase( server.m_NetAdr.ToString() );
+	}
+
+	void RefreshComplete( NServerResponse ) override { complete = true; }
+
+	void Stop()
+	{
+		if ( !complete && ( query != LUA_NOREF || !pings.empty() ) )
+		{
+			IServersInfo *backend = MenuServerBackend();
+			if ( backend )
+			{
+				backend->StopRefresh();
+				backend->StopAddressRefresh();
+			}
+		}
+		complete = false;
+		replies.clear();
+		received.clear();
+		missing.clear();
+	}
+
+	void Finish( lua_State *state )
+	{
+		Stop();
+		if ( query == LUA_NOREF ) return;
+		lua_rawgeti( state, LUA_REGISTRYINDEX, query );
+		luaL_unref( state, LUA_REGISTRYINDEX, query );
+		query = LUA_NOREF;
+		lua_getfield( state, -1, "Finished" );
+		lua_remove( state, -2 );
+		if ( lua_isfunction( state, -1 ) ) luasrc_pcall( state, 0, 0, 0 );
+		else lua_pop( state, 1 );
+	}
+
+	void Start( lua_State *state, const std::string &type, int ref )
+	{
+		Finish( state );
+		for ( const auto &ping : pings )
+			luaL_unref( state, LUA_REGISTRYINDEX, ping.second );
+		pings.clear();
+		query = ref;
+		deadline = Plat_FloatTime() + 15;
+		IServersInfo *backend = MenuServerBackend();
+		if ( !backend ) complete = true;
+		else if ( type == "internet" ) backend->RequestInternetServerList( "garrysmod", this );
+		else if ( type == "lan" ) backend->RequestLANServerList( "garrysmod", this );
+		else if ( type == "favorite" || type == "history" )
+		{
+			const bool favorite = type == "favorite";
+			KeyValues::AutoDelete entries( favorite ? "favorites" : "history" );
+			entries->LoadFromFile( filesystem, favorite ? "ServerBrowserFavorites.vdf" : "ServerBrowserHistory.vdf", "CONFIG" );
+			std::vector<netadr_t> addresses;
+			for ( KeyValues *item = entries->GetFirstSubKey(); item; item = item->GetNextKey() )
+			{
+				netadr_t adr;
+				if ( adr.SetFromString( item->GetString( "addr" ) ) && adr.IsValid() )
+				{
+					addresses.push_back( adr );
+					missing[adr.ToString()] = true;
+				}
+			}
+			if ( favorite )
+			{
+				HL2SB_RefreshFavorites( steamapicontext ? steamapicontext->SteamMatchmaking() : NULL,
+					steamapicontext ? steamapicontext->SteamUtils() : NULL );
+				for ( int i = 0; i < s_vecFavoriteServers.Count(); ++i )
+				{
+					netadr_t adr;
+					adr.SetIPAndPort( (uint32)s_vecFavoriteServers[i], (uint16)(s_vecFavoriteServers[i] >> 32) );
+					if ( !adr.IsValid() || missing.count( adr.ToString() ) ) continue;
+					addresses.push_back( adr );
+					missing[adr.ToString()] = true;
+				}
+			}
+			if ( addresses.empty() ) complete = true;
+			else backend->RequestServerListByAddress( addresses.data(), (int)addresses.size(), this );
+		}
+		else complete = true;
+	}
+
+	bool Dispatch( lua_State *state, const newgameserver_t *server, const char *address )
+	{
+		lua_rawgeti( state, LUA_REGISTRYINDEX, query );
+		lua_getfield( state, -1, server ? "Callback" : "CallbackFailed" );
+		lua_remove( state, -2 );
+		if ( !lua_isfunction( state, -1 ) ) { lua_pop( state, 1 ); return true; }
+		if ( server ) PushServerDetails( state, *server );
+		else lua_pushstring( state, address );
+		if ( luasrc_pcall( state, server ? 17 : 1, 1, 0 ) ) return false;
+		const bool stop = lua_isboolean( state, -1 ) && !lua_toboolean( state, -1 );
+		lua_pop( state, 1 );
+		return !stop;
+	}
+
+	void Tick( lua_State *state )
+	{
+		// A Lua callback may enqueue another search. Replace the active
+		// request only between dispatches, never while iterating its replies.
+		if ( nextQuery != LUA_NOREF )
+		{
+			const int ref = nextQuery;
+			nextQuery = LUA_NOREF;
+			const std::string type = nextType;
+			Start( state, type, ref );
+		}
+		if ( query == LUA_NOREF && pings.empty() )
+		{
+			if ( pending.empty() ) return;
+			pings.swap( pending );
+			std::vector<netadr_t> addresses;
+			for ( const auto &ping : pings )
+			{
+				netadr_t adr;
+				if ( adr.SetFromString( ping.first.c_str() ) && adr.IsValid() ) addresses.push_back( adr );
+			}
+			deadline = Plat_FloatTime() + 5;
+			IServersInfo *backend = MenuServerBackend();
+			if ( backend && !addresses.empty() ) backend->RequestServerListByAddress( addresses.data(), (int)addresses.size(), this );
+			else complete = true;
+		}
+		const bool done = complete || Plat_FloatTime() >= deadline;
+		if ( query != LUA_NOREF )
+		{
+			std::vector<newgameserver_t> batch;
+			batch.swap( replies );
+			for ( const auto &server : batch )
+				if ( !Dispatch( state, &server, NULL ) ) { Finish( state ); return; }
+			if ( !done ) return;
+			for ( const auto &item : missing )
+				if ( !Dispatch( state, NULL, item.first.c_str() ) ) break;
+			Finish( state );
+		}
+		else if ( done )
+		{
+			for ( const auto &ping : pings )
+			{
+				lua_rawgeti( state, LUA_REGISTRYINDEX, ping.second );
+				luaL_unref( state, LUA_REGISTRYINDEX, ping.second );
+				int args = 0;
+				for ( const auto &server : replies )
+					if ( ping.first == server.m_NetAdr.ToString() ) { PushServerDetails( state, server ); args = 17; break; }
+				luasrc_pcall( state, args, 0, 0 );
+			}
+			Stop();
+			pings.clear();
+		}
+	}
+} s_MenuServers;
+
+struct MenuPlayers : IServerPlayersResponse
+{
+	struct Player { std::string name; int score; float time; };
+	std::vector<Player> players;
+	int callback = LUA_NOREF;
+	bool done = false;
+	double deadline = 0;
+	void AddPlayerToList( const char *name, int score, float time ) override { players.push_back( {name, score, time} ); }
+	void PlayersFailedToRespond() override { done = true; }
+	void PlayersRefreshComplete() override { done = true; }
+
+	void Clear( lua_State *state )
+	{
+		if ( callback != LUA_NOREF )
+		{
+			IServersInfo *backend = MenuServerBackend();
+			if ( !done && backend ) backend->CancelPlayerRequest();
+			luaL_unref( state, LUA_REGISTRYINDEX, callback );
+		}
+		callback = LUA_NOREF;
+		players.clear();
+		done = false;
+	}
+
+	void Tick( lua_State *state )
+	{
+		if ( callback == LUA_NOREF || ( !done && Plat_FloatTime() < deadline ) ) return;
+		lua_rawgeti( state, LUA_REGISTRYINDEX, callback );
+		lua_newtable( state );
+		int i = 0;
+		for ( const auto &player : players )
+		{
+			lua_newtable( state );
+			lua_pushstring( state, player.name.c_str() ); lua_setfield( state, -2, "name" );
+			lua_pushinteger( state, player.score ); lua_setfield( state, -2, "score" );
+			lua_pushnumber( state, player.time ); lua_setfield( state, -2, "time" );
+			lua_rawseti( state, -2, ++i );
+		}
+		Clear( state );
+		luasrc_pcall( state, 1, 0, 0 );
+	}
+} s_MenuPlayers;
+
+int MenuQuery( lua_State *state )
+{
+	luaL_checktype( state, 1, LUA_TTABLE );
+	lua_getfield( state, 1, "Type" );
+	const std::string type = luaL_optstring( state, -1, "internet" );
+	lua_pop( state, 1 );
+	luaL_unref( state, LUA_REGISTRYINDEX, s_MenuServers.nextQuery );
+	lua_pushvalue( state, 1 );
+	s_MenuServers.nextQuery = luaL_ref( state, LUA_REGISTRYINDEX );
+	s_MenuServers.nextType = type;
+	return 0;
+}
+
+int MenuPing( lua_State *state )
+{
+	const char *address = luaL_checkstring( state, 1 );
+	luaL_checktype( state, 2, LUA_TFUNCTION );
+	netadr_t adr;
+	const std::string key = adr.SetFromString( address ) && adr.IsValid() ? adr.ToString() : address;
+	auto old = s_MenuServers.pending.find( key );
+	if ( old != s_MenuServers.pending.end() ) luaL_unref( state, LUA_REGISTRYINDEX, old->second );
+	lua_pushvalue( state, 2 );
+	s_MenuServers.pending[key] = luaL_ref( state, LUA_REGISTRYINDEX );
+	return 0;
+}
+
+int MenuPlayerList( lua_State *state )
+{
+	const char *address = luaL_checkstring( state, 1 );
+	luaL_checktype( state, 2, LUA_TFUNCTION );
+	s_MenuPlayers.Clear( state );
+	lua_pushvalue( state, 2 );
+	s_MenuPlayers.callback = luaL_ref( state, LUA_REGISTRYINDEX );
+	s_MenuPlayers.deadline = Plat_FloatTime() + 6;
+	netadr_t adr;
+	IServersInfo *backend = MenuServerBackend();
+	if ( backend && adr.SetFromString( address ) && adr.IsValid() ) backend->RequestPlayerList( adr, &s_MenuPlayers );
+	else s_MenuPlayers.done = true;
+	return 0;
+}
 }
 
 static int HL2SB_MenuIsServerFavorite( lua_State *state )
@@ -778,7 +1092,8 @@ static void HL2SB_PumpManifest( lua_State *state )
 	std::string body;
 	{ std::lock_guard<std::mutex> lock( s_ManifestMutex ); body.swap( s_ManifestResponse ); }
 	if ( HL2SB_ManifestValid( state, body ) ) {
-		Msg( "GetAPIManifest: loaded online manifest.\n" );
+		if ( hl2sb_dev_msgs.GetBool() )
+			Msg( "GetAPIManifest: loaded online manifest.\n" );
 		filesystem->CreateDirHierarchy( "settings", "MOD" );
 		CUtlBuffer data( 0, 0, 0 ); data.Put( body.data(), body.size() );
 		if ( !filesystem->WriteFile( kManifestCache, "MOD", data ) ) Warning( "GetAPIManifest: could not write cache.\n" );
@@ -789,7 +1104,9 @@ static void HL2SB_PumpManifest( lua_State *state )
 		if ( !HL2SB_ManifestValid( state, body ) ) {
 			body.clear();
 			Warning( "GetAPIManifest: online request failed and no valid cache exists.\n" );
-		} else Msg( "GetAPIManifest: using cached manifest.\n" );
+		} else if ( hl2sb_dev_msgs.GetBool() ) {
+			Msg( "GetAPIManifest: using cached manifest.\n" );
+		}
 	}
 	std::vector<int> callbacks; callbacks.swap( s_ManifestCallbacks );
 	for ( size_t i = 0; i < callbacks.size(); ++i ) {
@@ -836,9 +1153,7 @@ static int HL2SB_MenuGuiShowConsole( lua_State *state )
 
 static int HL2SB_MenuGuiIsConsoleVisible( lua_State *state )
 {
-	CreateInterfaceFn factory = s_MenuGameUI.GetFactory();
-	IGameConsole *console = factory ? static_cast<IGameConsole *>( factory( GAMECONSOLE_INTERFACE_VERSION, NULL ) ) : NULL;
-	lua_pushboolean( state, console && console->IsConsoleVisible() );
+	lua_pushboolean( state, engine && engine->Con_IsVisible() );
 	return 1;
 }
 
@@ -1016,6 +1331,8 @@ public:
 	{
 		if ( !LGameUI || m_bInTick ) return;
 		m_bInTick = true;
+		s_MenuServers.Tick( LGameUI );
+		s_MenuPlayers.Tick( LGameUI );
 		if ( !m_bStarted )
 		{
 			// The engine reads archived browser settings after starting the client DLL.
@@ -1075,6 +1392,10 @@ static void HL2SB_MenuLoadPresentation()
 		if ( !cvar->FindCommand( "derma_icon_browser" ) && filesystem->FileExists( iconBrowserScript, "MOD" ) )
 			luasrc_dofile( LGameUI, iconBrowserScript );
 
+		const char *cefCreditsScript = LUA_ROOT "/menu/cef_credits.lua";
+		if ( !cvar->FindCommand( "cef_credits" ) && filesystem->FileExists( cefCreditsScript, "MOD" ) )
+			luasrc_dofile( LGameUI, cefCreditsScript );
+
 		if ( luasrc_dofile( LGameUI, LUA_ROOT "/menu/crosshair_setup.lua" ) != 0 )
 			luasrc_LuaWarnMsgF( "HL2SB: menu realm: crosshair setup failed to load\n" );
 	}
@@ -1089,6 +1410,15 @@ void HL2SB_MenuRuntimeStart()
 
 void HL2SB_MenuShutdownTimers( lua_State *state )
 {
+	s_MenuServers.Stop();
+	luaL_unref( state, LUA_REGISTRYINDEX, s_MenuServers.nextQuery );
+	luaL_unref( state, LUA_REGISTRYINDEX, s_MenuServers.query );
+	for ( const auto &ping : s_MenuServers.pending )
+		luaL_unref( state, LUA_REGISTRYINDEX, ping.second );
+	for ( const auto &ping : s_MenuServers.pings )
+		luaL_unref( state, LUA_REGISTRYINDEX, ping.second );
+	s_MenuServers = MenuServerList();
+	s_MenuPlayers.Clear( state );
 	for ( const auto &timer : s_MenuSimpleTimers )
 		luaL_unref( state, LUA_REGISTRYINDEX, timer.functionRef );
 	s_MenuSimpleTimers.clear();
@@ -1100,6 +1430,7 @@ void HL2SB_MenuShutdownTimers( lua_State *state )
 
 void HL2SB_MenuRuntimeStop()
 {
+	HL2SB_CancelMapLoadingPrewarm();
 	HL2SB_CloseCrosshairSetup();
 	HL2SB_MenuStopWorkshop( LGameUI );
 	s_ManifestStopping.store( true );
@@ -1311,6 +1642,9 @@ static const luaL_Reg gameui_menu_funcs[] =
 	LUALIB_API int luaopen_gameui_menu (lua_State *L)
 {
 	static const luaL_Reg serverlistFuncs[] = {
+		{ "Query", MenuQuery },
+		{ "PingServer", MenuPing },
+		{ "PlayerList", MenuPlayerList },
 		{ "IsServerFavorite", HL2SB_MenuIsServerFavorite },
 		{ "IsCurrentServerFavorite", HL2SB_MenuIsCurrentServerFavorite },
 		{ "AddServerToFavorites", HL2SB_MenuAddServerToFavorites },
@@ -1419,7 +1753,7 @@ CON_COMMAND( crosshair_setup, "Open the crosshair editor (menu realm)" )
 	s_OpeningCrosshairSetup = false;
 }
 
-CON_COMMAND( hl2sb_native_addons, "Open the native Addons dialog" )
+static void HL2SB_OpenAddonsManagerCommand()
 {
 	if ( !LGameUI || engine->IsDrawingLoadingImage() )
 		return;
@@ -1433,6 +1767,21 @@ CON_COMMAND( hl2sb_native_addons, "Open the native Addons dialog" )
 
 	extern void HL2SB_ShowNativeAddonsDialog();
 	HL2SB_ShowNativeAddonsDialog();
+}
+
+CON_COMMAND( lua_addons_manager, "Open the Addons manager" )
+{
+	HL2SB_OpenAddonsManagerCommand();
+}
+
+CON_COMMAND( luaaddonsmanager, "Open the Addons manager" )
+{
+	HL2SB_OpenAddonsManagerCommand();
+}
+
+CON_COMMAND_F( hl2sb_native_addons, "Legacy alias for lua_addons_manager", FCVAR_HIDDEN )
+{
+	HL2SB_OpenAddonsManagerCommand();
 }
 
 CON_COMMAND( hl2sb_lua_errors, "Open the native Problems panel" )

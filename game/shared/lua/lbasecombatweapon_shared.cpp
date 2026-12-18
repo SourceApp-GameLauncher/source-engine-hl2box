@@ -721,11 +721,6 @@ static int CBaseCombatWeapon_IsLocked (lua_State *L) {
   return 1;
 }
 
-static int CBaseCombatWeapon_IsMeleeWeapon (lua_State *L) {
-  lua_pushboolean(L, luaL_checkweapon(L, 1)->IsMeleeWeapon());
-  return 1;
-}
-
 static int CBaseCombatWeapon_IsPredicted (lua_State *L) {
   lua_pushboolean(L, luaL_checkweapon(L, 1)->IsPredicted());
   return 1;
@@ -1095,6 +1090,9 @@ static int CBaseCombatWeapon___newindex (lua_State *L) {
     return 0;
   }
   const char *field = luaL_checkstring(L, 2);
+#ifdef CLIENT_DLL
+  pWeapon->UpdateScriptedRenderTransform( L, field, 3 );
+#endif
   if (Q_strcmp(field, "m_bAltFiresUnderwater") == 0)
     pWeapon->m_bAltFiresUnderwater = luaL_checkboolean(L, 3);
   else if (Q_strcmp(field, "m_bFireOnEmpty") == 0)
@@ -1144,15 +1142,7 @@ static int CBaseCombatWeapon___newindex (lua_State *L) {
   else if (Q_strcmp(field, "m_nViewModelIndex") == 0)
     pWeapon->m_nViewModelIndex.GetForModify() = luaL_checkint(L, 3);
   else {
-    // HL2SB: < 0, not == LUA_NOREF -- LUA_REFNIL (-1) is a legal "no table"
-    // state; the old test let lua_getref(-1) push nil and silently drop the
-    // field write (see CBaseEntity___newindex).  Weapon scripts keep per-weapon
-    // fields here (self.ReloadDelay etc.).
-    if (pWeapon->m_nTableReference < 0) {
-      lua_newtable(L);
-      pWeapon->m_nTableReference = luaL_ref(L, LUA_REGISTRYINDEX);
-    }
-    lua_getref(L, pWeapon->m_nTableReference);
+    HL2SB_PushEntityInstanceTable( L, pWeapon );
     lua_pushvalue(L, 3);
     lua_setfield(L, -2, field);
 	lua_pop(L, 1);
@@ -1303,7 +1293,6 @@ static const luaL_Reg CBaseCombatWeaponmeta[] = {
   {"IsCarriedByLocalPlayer", CBaseCombatWeapon_IsCarriedByLocalPlayer},
 #endif
   {"IsLocked", CBaseCombatWeapon_IsLocked},
-  {"IsMeleeWeapon", CBaseCombatWeapon_IsMeleeWeapon},
   {"IsPredicted", CBaseCombatWeapon_IsPredicted},
   {"IsScripted", CBaseCombatWeapon_IsScripted},
   {"IsViewModelSequenceFinished", CBaseCombatWeapon_IsViewModelSequenceFinished},

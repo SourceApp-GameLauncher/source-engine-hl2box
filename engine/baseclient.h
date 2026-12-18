@@ -188,6 +188,7 @@ public:
 private:	
 
 	void			OnRequestFullUpdate();
+	void			DispatchFullUpdateEvent();
 
 
 public:
@@ -202,6 +203,7 @@ public:
 	char			m_GUID[SIGNED_GUID_LEN + 1]; // the clients CD key
 
 	CSteamID		m_SteamID;			// This is valid when the client is authenticated
+	CSteamID		m_OPGMLicenseOwner;
 	
 	uint32			m_nFriendsID;		// client's friends' ID
 	char			m_FriendsName[MAX_PLAYER_NAME_LENGTH];
@@ -210,6 +212,7 @@ public:
 	bool			m_bConVarsChanged;	// true if convars updated and not changes process yet
 	bool			m_bInitialConVarsSet; // Has the client sent their initial set of convars
 	bool			m_bSendServerInfo;	// true if we need to send server info packet to start connect
+	bool			m_bPendingFullUpdateEvent;
 	CBaseServer		*m_Server;			// pointer to server object
 	bool			m_bIsHLTV;			// if this a HLTV proxy ?
 #if defined( REPLAY_ENABLED )

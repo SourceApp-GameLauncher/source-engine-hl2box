@@ -7,6 +7,9 @@
 #include "cbase.h"
 #include "c_baseanimating.h"
 #include "baseviewmodel_shared.h"
+#ifdef LUA_SDK
+#include "hl1/hl1_basecombatweapon_shared.h"
+#endif
 #include "model_types.h"
 #include "materialsystem/imaterial.h"
 #include "materialsystem/imaterialsystem.h"
@@ -75,6 +78,7 @@
 #include "tier0/memdbgon.h"
 
 extern bool HL2SB_IsNetworkedRagdoll( C_BaseAnimating *pEntity );
+extern ConVar hl2sb_dev_msgs;
 
 static ConVar cl_SetupAllBones( "cl_SetupAllBones", "0" );
 ConVar r_sequence_debug( "r_sequence_debug", "" );
@@ -267,6 +271,7 @@ END_PREDICTION_DATA()
 LINK_ENTITY_TO_CLASS( client_ragdoll, C_ClientRagdoll );
 
 BEGIN_DATADESC( C_ClientRagdoll )
+	DEFINE_FIELD( m_hOPGMRagdollSource, FIELD_EHANDLE ),
 	DEFINE_FIELD( m_bFadeOut, FIELD_BOOLEAN ),
 	DEFINE_FIELD( m_bImportant, FIELD_BOOLEAN ),
 	DEFINE_FIELD( m_iCurrentFriction, FIELD_INTEGER ),
@@ -1490,7 +1495,7 @@ bool C_BaseAnimating::IsBoneMatrixAvailable( int iBone, bool bForWrite )
 		iBone >= m_CachedBoneData.Count() || !m_BoneAccessor.GetBoneArrayForWrite() )
 		return false;
 	const int mask = bForWrite ? m_BoneAccessor.GetWritableBones() : m_BoneAccessor.GetReadableBones();
-	return ( mask & hdr->boneFlags( iBone ) ) != 0;
+	return ( mask & hdr->pBone( iBone )->flags ) != 0;
 }
 
 extern int HL2SB_GetBoneJiggle(CBaseEntity *entity, int bone);
@@ -2152,8 +2157,40 @@ bool C_BaseAnimating::CalcAttachments()
 	VPROF( "C_BaseAnimating::CalcAttachments" );
 
 
-	// Make sure m_CachedBones is valid.
+#ifdef LUA_SDK
+	// A bone callback may ask for another attachment, including through
+	// a bone-merged child. Limit recursion per entity without changing its ABI.
+	struct AttachmentCall
+	{
+		C_BaseAnimating *entity;
+		AttachmentCall *previous;
+	};
+	static thread_local AttachmentCall *active = NULL;
+	int depth = 0;
+	for ( AttachmentCall *call = active; call; call = call->previous )
+	{
+		if ( call->entity == this && ++depth >= 5 )
+			return false;
+	}
+
+	AttachmentCall current = { this, active };
+	active = &current;
+	// Render effects can distort bones. Preserve an effect set by a callback.
+	const unsigned char savedFX = m_nRenderFX;
+	m_nRenderFX = kRenderFxNone;
+	const bool success = SetupBones( NULL, -1, BONE_USED_BY_ANYTHING, gpGlobals->curtime );
+	if ( m_nRenderFX == kRenderFxNone )
+		m_nRenderFX = savedFX;
+	active = current.previous;
+
+	// GMod keeps the attachment result but does not reuse this build as
+	// the final render pose. ClientThink can change the pose after CalcView.
+	if ( success )
+		InvalidateBoneCache();
+	return success;
+#else
 	return SetupBones( NULL, -1, BONE_USED_BY_ATTACHMENT, gpGlobals->curtime );
+#endif
 }
 
 //-----------------------------------------------------------------------------
@@ -3650,33 +3687,30 @@ int C_BaseAnimating::InternalDrawModel( int flags )
 	matrix3x4_t *pBoneToWorld = NULL;
 	bool bMarkAsDrawn = modelrender->DrawModelSetup( *pInfo, &state, NULL, &pBoneToWorld );
 	
-	// Scale the base transform if we don't have a bone hierarchy
-	if ( IsModelScaled() )
-	{
-		CStudioHdr *pHdr = GetModelPtr();
-		if ( pHdr && pBoneToWorld && pHdr->numbones() == 1 )
-		{
-			// Scale the bone to world at this point
-			const float flScale = GetModelScale();
-			VectorScale( (*pBoneToWorld)[0], flScale, (*pBoneToWorld)[0] );
-			VectorScale( (*pBoneToWorld)[1], flScale, (*pBoneToWorld)[1] );
-			VectorScale( (*pBoneToWorld)[2], flScale, (*pBoneToWorld)[2] );
-		}
-	}
-
-	// HL2SB GMod compat: Entity:EnableMatrix - when a render matrix is stored
-	// on this entity, draw a PRIVATE copy of the bone array multiplied by it
-	// (out = bone * matrix, i.e. the matrix applies in the model's own space
-	// about the entity origin).  A copy is used instead of writing the shared
-	// bone cache in place: the cache survives across frames, so an in-place
-	// multiply would compound every frame it stays valid.
+	// Apply draw-time transforms to a private copy so repeated draws cannot
+	// compound scale or change the bones seen by other consumers.
 	matrix3x4_t *pBonesToDraw = pBoneToWorld;
+	CUtlVector<matrix3x4_t> scaledBones;
 	CUtlVector<matrix3x4_t> renderMatrixBones;
 	if ( pBoneToWorld )
 	{
+		extern bool OPGM_GetLegacyTransform( C_BaseEntity *entity );
+		const bool bLegacyTransform = OPGM_GetLegacyTransform( this );
 		CStudioHdr *pHdr = GetModelPtr();
-		int nBones = pHdr ? pHdr->numbones() : 0;
-		if ( nBones > 0 && HL2SB_RenderMatrix_Build( this, pBoneToWorld, nBones, renderMatrixBones ) )
+		const int nBones = pHdr ? pHdr->numbones() : 0;
+		if ( nBones > 0 && IsModelScaled() && ( bLegacyTransform || nBones == 1 ) )
+		{
+			scaledBones.SetCount( nBones );
+			Q_memcpy( scaledBones.Base(), pBoneToWorld, nBones * sizeof( matrix3x4_t ) );
+			pBonesToDraw = scaledBones.Base();
+			const float flScale = GetModelScale();
+			for ( int row = 0; row < 3; ++row )
+				VectorScale( (*pBonesToDraw)[row], flScale, (*pBonesToDraw)[row] );
+		}
+
+		// The old RenderMultiply path only handled models with one bone.
+		if ( nBones > 0 && ( !bLegacyTransform || nBones == 1 ) &&
+			 HL2SB_RenderMatrix_Build( this, pBonesToDraw, nBones, renderMatrixBones ) )
 			pBonesToDraw = renderMatrixBones.Base();
 	}
 
@@ -3878,8 +3912,9 @@ void C_BaseAnimating::DoAnimationEvents( CStudioHdr *pStudioHdr )
 			FireEvent( GetAbsOrigin(), GetAbsAngles(), pevent[ i ].event, pevent[ i ].pszOptions() );
 		}
 
-		// Necessary to get the next loop working
-		m_flPrevEventCycle = -0.01;
+		// On a large cycle rewind, only dispatch events at the new cursor.
+		// Replaying from frame zero duplicates sounds already heard before correction.
+		m_flPrevEventCycle = flEventCycle - 0.001f;
 	}
 
 	for (int i = 0; i < (int)seqdesc.numevents; i++)
@@ -4632,8 +4667,21 @@ void C_BaseAnimating::FireObsoleteEvent( const Vector& origin, const QAngle& ang
 
 			if ( iAttachment != -1 && m_Attachments.Count() > iAttachment )
 			{
-				GetAttachment( iAttachment+1, attachOrigin, attachAngles );
+				if ( !GetAttachment( iAttachment + 1, attachOrigin, attachAngles ) )
+					break;
+
 				int entId = render->GetViewEntity();
+#ifdef LUA_SDK
+				// A remote world model must not borrow the local viewer's muzzle.
+				if ( ( !bFirstPerson && IsNPC() ) || dynamic_cast<C_BaseHL1CombatWeapon *>( this ) )
+					entId = entindex();
+				else if ( IsViewModel() )
+				{
+					C_BaseViewModel *pViewModel = static_cast<C_BaseViewModel *>( this );
+					if ( dynamic_cast<C_BaseHL1CombatWeapon *>( pViewModel->GetWeapon() ) )
+						entId = entindex();
+				}
+#endif
 				ClientEntityHandle_t hEntity = ClientEntityList().EntIndexToHandle( entId );
 				tempents->MuzzleFlash( attachOrigin, attachAngles, atoi( options ), hEntity, bFirstPerson );
 			}
@@ -5163,6 +5211,8 @@ C_BaseAnimating *C_BaseAnimating::CreateRagdollCopy()
 		return NULL;
 	}
 
+	pRagdoll->OPGM_SetRagdollSource( this );
+
 	// move my current model instance to the ragdoll's so decals are preserved.
 	SnatchModelInstance( pRagdoll );
 
@@ -5212,18 +5262,32 @@ C_BaseAnimating *C_BaseAnimating::BecomeRagdollOnClient()
 	const bool bWasBuiltRagdoll = m_builtRagdoll;
 	C_BaseAnimating *pRagdoll = CreateRagdollCopy();
 	if ( !pRagdoll )
+	{
+		if ( hl2sb_dev_msgs.GetBool() )
+			Msg( "[HL2SB] Ragdoll copy failed for entity %d (model %d)\n", entindex(), GetModelIndex() );
 		return NULL;
+	}
 
 	matrix3x4_t boneDelta0[MAXSTUDIOBONES];
 	matrix3x4_t boneDelta1[MAXSTUDIOBONES];
 	matrix3x4_t currentBones[MAXSTUDIOBONES];
 	const float boneDt = 0.1f;
-	GetRagdollInitBoneArrays( boneDelta0, boneDelta1, currentBones, boneDt );
+	{
+		C_BaseAnimating::AutoAllowBoneAccess boneAccess( true, false );
+		GetRagdollInitBoneArrays( boneDelta0, boneDelta1, currentBones, boneDt );
+	}
 	if ( !pRagdoll->InitAsClientRagdoll( boneDelta0, boneDelta1, currentBones, boneDt ) )
 	{
+		if ( hl2sb_dev_msgs.GetBool() )
+			Msg( "[HL2SB] Ragdoll initialization failed for entity %d (model %d)\n", entindex(), GetModelIndex() );
 		pRagdoll->Release();
-		m_builtRagdoll = bWasBuiltRagdoll;
-		if ( !bWasNoDraw ) RemoveEffects( EF_NODRAW );
+		// A networked corpse stays hidden until its delayed server removal.
+		// Manual Lua copies can still roll back a failed conversion.
+		if ( m_nRenderFX != kRenderFxRagdoll )
+		{
+			m_builtRagdoll = bWasBuiltRagdoll;
+			if ( !bWasNoDraw ) RemoveEffects( EF_NODRAW );
+		}
 		return NULL;
 	}
 #if defined( LUA_SDK )
@@ -5259,6 +5323,12 @@ bool C_BaseAnimating::InitAsClientRagdoll( const matrix3x4_t *pDeltaBones0, cons
 	m_flPlaybackRate = 1;
 	
 	m_pRagdoll = CreateRagdoll( this, hdr, m_vecForce, m_nForceBone, pDeltaBones0, pDeltaBones1, pCurrentBonePosition, boneDt, bFixedConstraints );
+	if ( !m_pRagdoll )
+	{
+		SetMoveType( savedMovetype );
+		m_builtRagdoll = false;
+		return false;
+	}
 
 	// Cause the entity to recompute its shadow	type and make a
 	// version which only updates when physics state changes

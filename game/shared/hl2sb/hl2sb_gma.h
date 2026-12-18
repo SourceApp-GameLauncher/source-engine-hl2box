@@ -29,12 +29,13 @@
 // again whenever an addon is re-enabled in the main menu.  Both realms must
 // call it before their Lua passes so an addon's Lua is picked up as early as
 // possible.
-void HL2SB_MountGMAAddons();
+void HL2SB_MountGMAAddons( bool bReportWorkshop = false );
 
 // Numeric Workshop directories contain archives mounted directly from disk.
 bool HL2SB_IsWorkshopAddonId( const char *name );
 bool HL2SB_IsWorkshopAddonDirectory( const char *pszName );
 void HL2SB_UnmountWorkshopAddon( const char *pszName );
+bool HL2SB_ExtractLegacyWorkshopBin( const char *pszSource, const char *pszDestination );
 
 struct lua_State;
 struct HL2SBLocalGMAMetadata
@@ -48,8 +49,15 @@ struct HL2SBLocalGMAMetadata
 
 // Reads the metadata from a plain archive on disk without mounting it.
 bool HL2SB_ReadLocalGMAMetadata( const char *absolutePath, HL2SBLocalGMAMetadata &metadata );
+bool HL2SB_IsValidGMAArchive( const char *absolutePath );
+bool HL2SB_IsValidLegacyBinArchive( const char *absolutePath );
+bool HL2SB_IsPathSymlink( const char *path );
+bool HL2SB_IsBrokenSymlink( const char *path );
+std::string HL2SB_GetSymlinkTarget( const char *path );
+bool HL2SB_WorkshopScriptSource( const char *path, char *title, size_t titleSize, char *id, size_t idSize );
 void HL2SB_AppendMountedWorkshopAddons( lua_State *L, int firstIndex );
 void HL2SB_PushLocalWorkshopContent( lua_State *L, const char *gameDirectory, bool includeMetadata = false );
+bool HL2SB_ReadWorkshopMetadata( const char *gameDirectory, const char *id, HL2SBLocalGMAMetadata &metadata );
 bool HL2SB_HasLocalWorkshopContent( const char *gameDirectory, const char *id );
 
 // HL2SB: is this addon switched off in <gamedir>/addons_disabled.txt?  The list

@@ -7,6 +7,7 @@
 //===========================================================================//
 
 #include "cbase.h"
+#include "opgm_iplayerlicense.h"
 #ifdef LUA_SDK
 #include "engine/iserverpasswordcheck.h"
 #include "lua/hl2sb_playerbuttons.h"
@@ -183,6 +184,7 @@ CUtlLinkedList<CMapEntityRef, unsigned short> g_MapEntityRefs;
 
 // Engine interfaces.
 IVEngineServer	*engine = NULL;
+IOPGMPlayerLicense *g_pOPGMPlayerLicense = NULL;
 IVoiceServer	*g_pVoiceServer = NULL;
 #if !defined(_STATIC_LINKED)
 IFileSystem		*filesystem = NULL;
@@ -649,6 +651,7 @@ bool CServerGameDLL::DLLInit( CreateInterfaceFn appSystemFactory,
 	// init each (seperated for ease of debugging)
 	if ( (engine = (IVEngineServer*)appSystemFactory(INTERFACEVERSION_VENGINESERVER, NULL)) == NULL )
 		return false;
+	g_pOPGMPlayerLicense = (IOPGMPlayerLicense *)appSystemFactory( OPGM_PLAYER_LICENSE_INTERFACE_VERSION, NULL );
 	if ( (g_pVoiceServer = (IVoiceServer*)appSystemFactory(INTERFACEVERSION_VOICESERVER, NULL)) == NULL )
 		return false;
 	if ( (networkstringtable = (INetworkStringTableContainer *)appSystemFactory(INTERFACENAME_NETWORKSTRINGTABLESERVER,NULL)) == NULL )
@@ -1770,8 +1773,10 @@ static void SMenu_PublishEntityList( void )
 			g_pStringTableSMenuEntityList->AddString( true, pszClass );
 	}
 
-	Msg( "[HL2SB] SMenu: published %d spawnable class names to the client\n",
-		 g_pStringTableSMenuEntityList->GetNumStrings() );
+	const ConVarRef devMsgs( "hl2sb_dev_msgs", true );
+	if ( devMsgs.IsValid() && devMsgs.GetBool() )
+		Msg( "[HL2SB] SMenu: published %d spawnable class names to the client\n",
+			g_pStringTableSMenuEntityList->GetNumStrings() );
 }
 
 static void ReportStringTableUsage( INetworkStringTable *pTable, bool bEntries )
@@ -1845,7 +1850,7 @@ void CServerGameDLL::CreateNetworkStringTables( void )
 	// replicates the table to clients automatically, so both realms agree on
 	// the numeric id of every pooled name (reference behavior: GMod pools net
 	// message names in a network string table too).
-	networkstringtable->CreateStringTable( "LuaNetStrings", 1024 );
+	networkstringtable->CreateStringTable( "LuaNetStrings", 4096 );
 	INetworkStringTable *pClientLuaFiles = networkstringtable->CreateStringTable( "client_lua_files", 8192 );
 	if ( pClientLuaFiles )
 		pClientLuaFiles->AddString( true, "paths" );
@@ -2762,7 +2767,8 @@ const char *GetMaterialNameFromIndex( int nMaterialIndex )
 //-----------------------------------------------------------------------------
 void PrecacheParticleSystem( const char *pParticleSystemName )
 {
-	Assert( pParticleSystemName && pParticleSystemName[0] );
+	if ( !g_pStringTableParticleEffectNames || !pParticleSystemName || !pParticleSystemName[0] )
+		return;
 	g_pStringTableParticleEffectNames->AddString( CBaseEntity::IsServer(), pParticleSystemName );
 }
 
@@ -2772,10 +2778,15 @@ void PrecacheParticleSystem( const char *pParticleSystemName )
 //-----------------------------------------------------------------------------
 int GetParticleSystemIndex( const char *pParticleSystemName )
 {
-	if ( pParticleSystemName )
+	if ( g_pStringTableParticleEffectNames && pParticleSystemName && pParticleSystemName[0] )
 	{
 		int nIndex = g_pStringTableParticleEffectNames->FindStringIndex( pParticleSystemName );
-		if (nIndex != INVALID_STRING_INDEX )
+		if ( nIndex == INVALID_STRING_INDEX )
+		{
+			PrecacheParticleSystem( pParticleSystemName );
+			nIndex = g_pStringTableParticleEffectNames->FindStringIndex( pParticleSystemName );
+		}
+		if ( nIndex != INVALID_STRING_INDEX )
 			return nIndex;
 
 		DevWarning("Server: Missing precache for particle system \"%s\"!\n", pParticleSystemName );
@@ -3100,6 +3111,11 @@ void CServerGameEnts::CheckTransmit( CCheckTransmitInfo *pInfo, const unsigned s
 		}
 	}
 
+#ifdef LUA_SDK
+	// Apply per-recipient exclusions after other entities have marked their dependencies.
+	extern void OPGM_FilterExcludedTransmits( CCheckTransmitInfo *info, CBaseEntity *recipient );
+	OPGM_FilterExcludedTransmits( pInfo, pRecipientPlayer );
+#endif
 //	Msg("A:%i, N:%i, F: %i, P: %i\n", always, dontSend, fullCheck, PVS );
 }
 
@@ -3237,6 +3253,10 @@ void CServerGameClients::ClientDisconnect( edict_t *pEdict )
 	CBasePlayer *player = ( CBasePlayer * )CBaseEntity::Instance( pEdict );
 	if ( player )
 	{
+#ifdef LUA_SDK
+		extern void OPGM_ClearTransmitExclusions( CBaseEntity *recipient );
+		OPGM_ClearTransmitExclusions( player );
+#endif
 		if ( !g_fGameOver )
 		{
 			player->SetMaxSpeed( 0.0f );

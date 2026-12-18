@@ -81,6 +81,7 @@
 #include "basescripted.h"	// HL2SB: ENTITY:CalcAbsolutePosition dispatch (widgets)
 #endif
 
+#include "tier1/smartptr.h"
 // memdbgon must be the last include file in a .cpp file!!!
 #include "tier0/memdbgon.h"
 
@@ -275,6 +276,11 @@ extern void HL2SB_RecordEntityCreation(CBaseEntity *entity);
 extern bool HL2SB_GetSpawnEffect(CBaseEntity *entity);
 extern float HL2SB_GetSpawnEffectTime(CBaseEntity *entity);
 extern void HL2SB_ClearSpawnEffect(CBaseEntity *entity);
+extern bool OPGM_GetShouldServerRagdoll( CBaseEntity *entity );
+static void OPGM_SendServerRagdoll( const SendProp *, const void *entity, const void *, DVariant *out, int, int )
+{
+	out->m_Int = OPGM_GetShouldServerRagdoll( (CBaseEntity *)entity );
+}
 static void SendProxy_SpawnEffect(const SendProp *, const void *entity, const void *, DVariant *out, int, int) {
 	out->m_Int = HL2SB_GetSpawnEffect((CBaseEntity *)entity);
 }
@@ -323,6 +329,7 @@ IMPLEMENT_SERVERCLASS_ST_NOBASE( CBaseEntity, DT_BaseEntity )
 	SendPropInt		(SENDINFO(m_nRenderMode),	8, SPROP_UNSIGNED ),
 	SendPropInt		(SENDINFO(m_fEffects),		16, SPROP_UNSIGNED),
 #ifdef LUA_SDK
+	SendPropInt( "m_bOPGMServerRagdoll", 0, sizeof(int), 1, SPROP_UNSIGNED, OPGM_SendServerRagdoll ),
 	SendPropInt("m_bSpawnEffect", 0, sizeof(int), 1, SPROP_UNSIGNED, SendProxy_SpawnEffect),
 	SendPropFloat("m_flSpawnEffectCreationTime", 0, sizeof(float), 0, SPROP_NOSCALE, 0, HIGH_DEFAULT, SendProxy_SpawnEffectTime),
 #endif
@@ -514,6 +521,10 @@ CBaseEntity::~CBaseEntity( )
 {
 #ifdef LUA_SDK
 	HL2SB_SetTransmitWithParent( this, false );
+	extern void OPGM_ClearServerParentPhysNum( CBaseEntity *entity );
+	OPGM_ClearServerParentPhysNum( this );
+	extern void OPGM_ClearTransmitExclusions( CBaseEntity *recipient );
+	OPGM_ClearTransmitExclusions( this );
 #endif
 	// FIXME: This can't be called from UpdateOnRemove! There's at least one
 	// case where friction sounds are added between the call to UpdateOnRemove + ~CBaseEntity
@@ -548,7 +559,8 @@ CBaseEntity::~CBaseEntity( )
 #if defined( LUA_SDK )
 	extern void HL2SB_EntityClearAngleCallbacks( CBaseEntity *entity );
 	HL2SB_EntityClearAngleCallbacks( this );
-	lua_unref( L, m_nTableReference );
+	if ( L && m_nTableReference > 0 && lua_isrefvalid( L, m_nTableReference ) )
+		lua_unref( L, m_nTableReference );
 	// HL2SB: the released slot becomes a tombstone NUMBER until the registry
 	// reuses it - a resurrected or pooled successor must not inherit it.
 	m_nTableReference = LUA_NOREF;
@@ -4085,6 +4097,46 @@ void CBaseEntity::DrawOutputOverlay(CEventAction *ev)
 	}
 }
 
+
+#ifdef LUA_SDK
+// A Lua callback can query the same entity directly or through another entity's hook.
+struct OpGM_WaterLevelCall
+{
+	const CBaseEntity *entity;
+	const OpGM_WaterLevelCall *previous;
+};
+static const OpGM_WaterLevelCall *s_pWaterLevelCall;
+
+bool CBaseEntity::IsDispatchingWaterLevelChange() const
+{
+	for ( const OpGM_WaterLevelCall *call = s_pWaterLevelCall; call; call = call->previous )
+	{
+		if ( call->entity == this )
+			return true;
+	}
+	return false;
+}
+#endif
+
+void CBaseEntity::SetWaterLevel( int nLevel )
+{
+#ifdef LUA_SDK
+	const int oldLevel = GetWaterLevel();
+#endif
+	m_nWaterLevel = nLevel;
+#ifdef LUA_SDK
+	if ( oldLevel != nLevel && L )
+	{
+		const OpGM_WaterLevelCall call = { this, s_pWaterLevelCall };
+		CAutoPushPop<const OpGM_WaterLevelCall *> scope( s_pWaterLevelCall, &call );
+		BEGIN_LUA_CALL_HOOK( "OnEntityWaterLevelChanged" );
+			lua_pushentity( L, this );
+			lua_pushinteger( L, oldLevel );
+			lua_pushinteger( L, nLevel );
+		END_LUA_CALL_HOOK( 3, 0 );
+	}
+#endif
+}
 
 //-----------------------------------------------------------------------------
 // Entity events... these are events targetted to a particular entity

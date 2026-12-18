@@ -21,11 +21,13 @@
 #include "particles/particles.h"
 #include "filesystem.h"
 #include "tier1/CommandBuffer.h"
+#include "engine/opgm_playerconsolecommand.h"
 #include "tier0/fasttimer.h"
 #include "tier1/utlstring.h"
 #include "inetchannelinfo.h"
 #ifndef CLIENT_DLL
 #include "iserver.h"
+#include "../../../engine/lua_filesync_hash.h"
 #if !defined(NO_STEAM) && !defined(DISABLE_STEAM)
 #include "steam/steam_gameserver.h"
 extern CSteamGameServerAPIContext *steamgameserverapicontext;
@@ -38,13 +40,15 @@ extern CSteamGameServerAPIContext *steamgameserverapicontext;
 // accessors it and sent_ball need.
 #include "luamanager.h"
 #include "hl2sb_lua_errors.h"
-#ifndef CLIENT_DLL
 #include "lua_saverestore.h"
+#ifndef CLIENT_DLL
 #include "multiplay_gamerules.h"
 #endif
 
+#ifdef CLIENT_DLL
 // First Person Body reads this setting in its shadow update.
 static ConVar cl_drawownshadow("cl_drawownshadow", "0", FCVAR_ARCHIVE, "Render the local player's shadow");
+#endif
 extern ConVar hl2sb_dev_msgs;
 #include "lbaseentity_shared.h"
 // HL2SB: lua_toanimating() for the NetworkVar shim's m_nSkin carrier.  Each
@@ -67,6 +71,8 @@ extern ConVar hl2sb_dev_msgs;
 // (HULL_* / SCHED_*) that GMod publishes and scripted SNPCs (npc_scp173) use.
 #include "ai_default.h"			// SCHED_* enum
 #include "ai_hull.h"			// Hull_t (HULL_*)
+#include "ai_movetypes.h"
+#include "ai_task.h"
 #include "soundent.h"
 #include "util.h"				// HL2SB_NWResyncClient: UTIL_EntityByIndex
 // HL2SB (mc_swep audit B2): resource.AddFile queues client downloads by
@@ -93,6 +99,10 @@ extern ConVar hl2sb_dev_msgs;
 #include <utility>
 #include <algorithm>
 #include "tier1/KeyValues.h"
+#if defined(_WIN32) && !defined(_X360)
+#include "winlite.h"
+#include "tier0/vcrmode.h"
+#endif
 #if !defined(NO_STEAM) && !defined(DISABLE_STEAM)
 #include "steam/steam_api.h"
 extern CSteamAPIContext *steamapicontext;
@@ -107,6 +117,9 @@ struct HL2SB_GameDepot {
   const char *extraFolders;
 };
 
+static const int kHalfLifeDeathmatchSourceAppID = 360;
+static const int kLeft4Dead2AppID = 550;
+
 static const HL2SB_GameDepot s_GameDepots[] = {
   { "hl2", "Half-Life 2 & Episodes", 220, "episodic;ep2;lostcoast" },
   { "cstrike", "Counter-Strike: Source", 240, "" },
@@ -114,7 +127,7 @@ static const HL2SB_GameDepot s_GameDepots[] = {
   { "dod", "Day of Defeat: Source", 300, "" },
   { "hl2mp", "Half-Life 2: Deathmatch", 320, "" },
   { "hl1", "Half-Life: Source", 280, "" },
-  { "hl1mp", "Half-Life Deathmatch: Source", 360, "hl1" },
+  { "hl1mp", "Half-Life Deathmatch: Source", kHalfLifeDeathmatchSourceAppID, "hl1" },
   { "zeno_clash", "Zeno Clash (Model Pack)", 22208, "" },
   { "portal", "Portal", 400, "" },
   { "diprip", "D.I.P.R.I.P.", 17530, "" },
@@ -124,7 +137,7 @@ static const HL2SB_GameDepot s_GameDepots[] = {
   { "insurgency", "Insurgency (Source Mod)", 17700, "" },
   { "insurgency", "Insurgency (Standalone)", 222880, "" },
   { "ageofchivalry", "Age of Chivalry", 17510, "" },
-  { "left4dead2", "Left 4 Dead 2", 550, "left4dead2_dlc1;left4dead2_dlc2;left4dead2_dlc3;update" },
+  { "left4dead2", "Left 4 Dead 2", kLeft4Dead2AppID, "left4dead2_dlc1;left4dead2_dlc2;left4dead2_dlc3;update" },
   { "left4dead", "Left 4 Dead", 500, "left4dead_dlc3" },
   { "portal2", "Portal 2", 620, "portal2_dlc1;portal2_dlc2" },
   { "swarm", "Alien Swarm", 630, "" },
@@ -140,6 +153,193 @@ static const HL2SB_GameDepot s_GameDepots[] = {
   { "vietnam", "Military Conflict: Vietnam", 1012110, "gmod" },
   { "bms", "Black Mesa", 362890, "" },
 };
+
+static const struct HL2SB_ContentSubDepot {
+  int id;
+  const char *title;
+  const char *folder;
+  bool mayUseHalfLife2Root;
+} s_ContentSubDepots[] = {
+  { 380, "Half-Life 2: Episode One", "episodic", true },
+  { 420, "Half-Life 2: Episode Two", "ep2", true },
+  { 340, "Half-Life 2: Lost Coast", "lostcoast", true },
+  { 220, "Half-Life 2", "hl2base", false },
+  { 280, "Half-Life: Source", "hls", false },
+  { 440, "Team Fortress 2", "tf2", false }
+};
+
+struct HL2SB_ContentSource {
+  int appID;
+  std::string title, folder, path;
+};
+
+static void HL2SB_AppendContentSource( std::vector<HL2SB_ContentSource> &sources, const HL2SB_ContentSource &source ) {
+  for ( const HL2SB_ContentSource &existing : sources )
+    if ( !Q_stricmp( existing.path.c_str(), source.path.c_str() ) ) return;
+  sources.push_back( source );
+}
+
+static void HL2SB_AddContentSource( std::vector<HL2SB_ContentSource> &sources,
+                                  int appID, const char *title, const char *folder,
+                                  const std::string &root ) {
+  std::string path = root + "/" + folder;
+  V_FixSlashes( &path[0], '/' );
+  if ( !filesystem->FileExists( (path + "/gameinfo.txt").c_str(), NULL ) ) {
+    // Depot 361 ships the shared HL:S pack without a second gameinfo.txt.
+    if ( appID != kHalfLifeDeathmatchSourceAppID || Q_stricmp( folder, "hl1" ) ||
+         !filesystem->FileExists( (path + "/hl1_pak_dir.vpk").c_str(), NULL ) ) return;
+  }
+  HL2SB_ContentSource source = { appID, title, folder, path };
+  HL2SB_AppendContentSource( sources, source );
+}
+
+static void HL2SB_AddInstalledDepotContent( std::vector<HL2SB_ContentSource> &sources,
+                                         const HL2SB_GameDepot &game, const std::string &root ) {
+  // Match the depot mount order by adding the game's DLC and updates before the base.
+  // Require the parent game before treating sibling directories (such as update) as its content.
+  if ( ( game.appID == kLeft4Dead2AppID || game.appID == kHalfLifeDeathmatchSourceAppID ) &&
+       filesystem->FileExists( (root + "/" + game.folder + "/gameinfo.txt").c_str(), NULL ) ) {
+    const char *position = game.extraFolders;
+    while ( *position ) {
+      const char *end = strchr( position, ';' );
+      if ( !end ) end = position + strlen( position );
+      const std::string folder( position, end - position );
+      const std::string title = std::string( game.title ) + " (" + folder + ")";
+      HL2SB_AddContentSource( sources, game.appID, title.c_str(), folder.c_str(), root );
+      position = *end ? end + 1 : end;
+    }
+  }
+  HL2SB_AddContentSource( sources, game.appID, game.title, game.folder, root );
+}
+
+#if defined(_WIN32) && !defined(_X360)
+static void HL2SB_AddWindowsSteamLibrary( std::vector<std::string> &libraries, const char *directory ) {
+  // The registry and library list identify local libraries, not search patterns.
+  if ( !directory || !V_isalpha( directory[0] ) || directory[1] != ':' ||
+       ( directory[2] != '/' && directory[2] != '\\' ) ||
+       strpbrk( directory + 2, ":<>\"|?*;\r\n\t" ) )
+    return;
+
+  char path[MAX_PATH];
+  if ( strlen( directory ) >= sizeof( path ) ) return;
+  V_strncpy( path, directory, sizeof( path ) );
+  if ( !V_RemoveDotSlashes( path, '/' ) || path[1] != ':' ) return;
+  V_StripTrailingSlash( path );
+  if ( !filesystem->IsDirectory( (std::string( path ) + "/steamapps").c_str() ) ) return;
+  for ( const std::string &library : libraries )
+    if ( !Q_stricmp( library.c_str(), path ) ) return;
+  libraries.push_back( path );
+}
+
+static void HL2SB_AddWindowsSteamRegistryRoot( std::vector<std::string> &roots, HKEY hive,
+                                             REGSAM view, const char *valueName ) {
+  HKEY key;
+  if ( VCRHook_RegOpenKeyEx( hive, "Software\\Valve\\Steam", 0, KEY_QUERY_VALUE | view, &key ) != ERROR_SUCCESS )
+    return;
+  char path[MAX_PATH] = { 0 };
+  DWORD length = sizeof( path ) - 1, type = 0;
+  const LONG result = VCRHook_RegQueryValueEx( key, valueName, NULL, &type,
+    reinterpret_cast<unsigned char *>( path ), &length );
+  VCRHook_RegCloseKey( key );
+  if ( result == ERROR_SUCCESS && type == REG_SZ )
+    HL2SB_AddWindowsSteamLibrary( roots, path );
+}
+
+static std::vector<std::string> HL2SB_WindowsSteamLibraries() {
+  std::vector<std::string> libraries;
+  HL2SB_AddWindowsSteamRegistryRoot( libraries, HKEY_CURRENT_USER, 0, "SteamPath" );
+  HL2SB_AddWindowsSteamRegistryRoot( libraries, HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, "InstallPath" );
+  HL2SB_AddWindowsSteamRegistryRoot( libraries, HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, "InstallPath" );
+  if ( libraries.empty() ) {
+    static const char *const commonRoots[] = {
+      "Steam", "SteamLibrary", "Program Files (x86)/Steam", "Program Files/Steam"
+    };
+    const DWORD drives = GetLogicalDrives();
+    for ( int i = 0; i < 26; ++i ) {
+      if ( !(drives & (1UL << i)) ) continue;
+      const char drive[] = { static_cast<char>( 'A' + i ), ':', '\\', '\0' };
+      if ( GetDriveTypeA( drive ) != DRIVE_FIXED ) continue;
+      for ( const char *suffix : commonRoots )
+        HL2SB_AddWindowsSteamLibrary( libraries, (std::string( drive ) + suffix).c_str() );
+    }
+  }
+  const size_t rootCount = libraries.size();
+  for ( size_t i = 0; i < rootCount; ++i ) {
+    const std::string manifest = libraries[i] + "/steamapps/libraryfolders.vdf";
+    if ( !filesystem->FileExists( manifest.c_str(), NULL ) ) continue;
+    KeyValuesAD libraryFolders( "libraryfolders" );
+    libraryFolders->UsesEscapeSequences( true );
+    if ( !libraryFolders->LoadFromFile( filesystem, manifest.c_str() ) ||
+         Q_stricmp( libraryFolders->GetName(), "libraryfolders" ) ) continue;
+    for ( KeyValues *entry = libraryFolders->GetFirstSubKey(); entry; entry = entry->GetNextKey() ) {
+      // Older library lists store the path as the numbered entry's value.
+      const char *index = entry->GetName();
+      const size_t digits = strspn( index, "0123456789" );
+      if ( digits && !index[digits] )
+        HL2SB_AddWindowsSteamLibrary( libraries, entry->GetString( "path", entry->GetString() ) );
+    }
+  }
+  return libraries;
+}
+
+static std::string HL2SB_WindowsManifestInstallRoot( const std::string &library, int appID ) {
+  char appName[16];
+  V_snprintf( appName, sizeof( appName ), "%d", appID );
+  const std::string manifest = library + "/steamapps/appmanifest_" + appName + ".acf";
+  if ( !filesystem->FileExists( manifest.c_str(), NULL ) ) return {};
+
+  KeyValuesAD appState( "AppState" );
+  appState->UsesEscapeSequences( true );
+  if ( !appState->LoadFromFile( filesystem, manifest.c_str() ) ||
+       Q_stricmp( appState->GetName(), "AppState" ) ||
+       Q_strcmp( appState->GetString( "appid" ), appName ) ) return {};
+
+  const char *name = appState->GetString( "installdir" );
+  const size_t length = strlen( name );
+  if ( !length || name[length - 1] == ' ' || name[length - 1] == '.' ||
+       strpbrk( name, "\\/:<>\"|?*;\r\n\t" ) ) return {};
+  const std::string root = library + "/steamapps/common/" + name;
+  return root.size() < MAX_PATH ? root : std::string();
+}
+
+static std::string HL2SB_WindowsContentInstallRoot( const std::vector<std::string> &libraries,
+                                                   int manifestID, const char *folder ) {
+  for ( const std::string &library : libraries ) {
+    const std::string root = HL2SB_WindowsManifestInstallRoot( library, manifestID );
+    if ( !root.empty() && filesystem->FileExists( (root + "/" + folder + "/gameinfo.txt").c_str(), NULL ) )
+      return root;
+  }
+  return {};
+}
+
+static const std::vector<HL2SB_ContentSource> &HL2SB_WindowsLocalContentSources() {
+  static std::vector<HL2SB_ContentSource> sources;
+  static double refreshAt = 0.0;
+  const double now = Plat_FloatTime();
+  if ( now < refreshAt ) return sources;
+  refreshAt = now + 5.0;
+
+  sources.clear();
+  const std::vector<std::string> libraries = HL2SB_WindowsSteamLibraries();
+  for ( const HL2SB_GameDepot &game : s_GameDepots ) {
+    const std::string root = HL2SB_WindowsContentInstallRoot( libraries, game.appID, game.folder );
+    if ( !root.empty() ) HL2SB_AddInstalledDepotContent( sources, game, root );
+  }
+  for ( const HL2SB_ContentSubDepot &episode : s_ContentSubDepots ) {
+    if ( !episode.mayUseHalfLife2Root ) continue;
+    std::string root = HL2SB_WindowsContentInstallRoot( libraries, episode.id, episode.folder );
+    if ( root.empty() ) root = HL2SB_WindowsContentInstallRoot( libraries, 220, episode.folder );
+    if ( !root.empty() )
+      HL2SB_AddContentSource( sources, episode.id, episode.title, episode.folder, root );
+  }
+  return sources;
+}
+#else
+static const std::vector<HL2SB_ContentSource> &HL2SB_WindowsLocalContentSources() {
+  static const std::vector<HL2SB_ContentSource> sources;
+  return sources;
+}
+#endif
 
 static std::vector<std::string> HL2SB_GameSearchPaths( const char *pathID ) {
   const int size = filesystem->GetSearchPath( pathID, true, NULL, 0 );
@@ -172,6 +372,39 @@ static bool HL2SB_GameFolderMatches( const HL2SB_GameDepot &game, const char *fo
   return false;
 }
 
+static bool HL2SB_DepotIncludesSource( const HL2SB_GameDepot &depot, const HL2SB_ContentSource &source ) {
+  // HLDM:S shares hl1 only inside its own installation.
+  if ( depot.appID == kHalfLifeDeathmatchSourceAppID && Q_stricmp( depot.folder, source.folder.c_str() ) ) {
+    if ( !HL2SB_GameFolderMatches( depot, source.folder.c_str() ) ) return false;
+    if ( source.appID == depot.appID ) return true;
+    const std::string strRoot = source.path.substr( 0, source.path.find_last_of( '/' ) );
+    return filesystem->FileExists( (strRoot + "/hl1mp/gameinfo.txt").c_str(), NULL );
+  }
+  return source.appID == depot.appID ||
+    ( depot.appID != kLeft4Dead2AppID && Q_stricmp( depot.folder, source.folder.c_str() ) &&
+      HL2SB_GameFolderMatches( depot, source.folder.c_str() ) );
+}
+
+static const HL2SB_ContentSource *HL2SB_LocalInstallSource( int appID, const char *folder ) {
+  for ( const HL2SB_ContentSource &source : HL2SB_WindowsLocalContentSources() )
+    if ( source.appID == appID && !Q_stricmp( source.folder.c_str(), folder ) ) return &source;
+  return NULL;
+}
+
+static bool HL2SB_ContentSourceContainsPath( const std::string &source, const std::string &path ) {
+  return !Q_stricmp( source.c_str(), path.c_str() ) ||
+    ( path.size() > source.size() && path[source.size()] == '/' &&
+      !Q_strnicmp( source.c_str(), path.c_str(), source.size() ) );
+}
+
+static bool HL2SB_IsLocalDepotPath( const HL2SB_GameDepot &game, const std::string &path,
+                                  const std::vector<HL2SB_ContentSource> &localSources ) {
+  for ( const HL2SB_ContentSource &source : localSources )
+    if ( HL2SB_ContentSourceContainsPath( source.path, path ) && HL2SB_DepotIncludesSource( game, source ) )
+      return true;
+  return false;
+}
+
 static std::vector<std::string> HL2SB_ConfiguredDepotPaths( const HL2SB_GameDepot &game ) {
   const std::string prefix = "MOUNT_CFG_";
   std::vector<std::string> paths = HL2SB_GameSearchPaths( (prefix + game.folder).c_str() );
@@ -187,7 +420,7 @@ static std::vector<std::string> HL2SB_ConfiguredDepotPaths( const HL2SB_GameDepo
   return paths;
 }
 
-static bool HL2SB_IsDepotSearchPath( const HL2SB_GameDepot &game, const std::string &path ) {
+static bool HL2SB_IsDepotSearchPath( const HL2SB_GameDepot &game, const std::string &path, bool includeBundled = true ) {
   // Addon and download directory names do not identify mounted games.
   if ( Q_stristr( path.c_str(), "/addons/" ) || Q_stristr( path.c_str(), "/download/" ) ||
        Q_stristr( path.c_str(), "/workshop/" ) ) return false;
@@ -199,6 +432,7 @@ static bool HL2SB_IsDepotSearchPath( const HL2SB_GameDepot &game, const std::str
   const size_t parentSlash = directory.find_last_of( '/' );
   const std::string folder = directory.substr( parentSlash == std::string::npos ? 0 : parentSlash + 1 );
   if ( packed && !Q_stricmp( folder.c_str(), "sourceengine" ) ) {
+    if ( !includeBundled ) return false;
     const std::string pack = std::string( "content_" ) + game.folder;
     return !Q_stricmp( name.c_str(), (pack + ".vpk").c_str() ) ||
            !Q_stricmp( name.c_str(), (pack + "_dir.vpk").c_str() );
@@ -223,12 +457,14 @@ void HL2SB_RefreshGameContentPaths() {
   typedef std::pair<std::string, std::string> GamePath;
   static std::vector<GamePath> aliases;
   const std::vector<std::string> paths = HL2SB_GameSearchPaths( "GAME" );
+  const std::vector<HL2SB_ContentSource> &localSources = HL2SB_WindowsLocalContentSources();
   std::vector<GamePath> next;
   for ( int i = 0; i < ARRAYSIZE(s_GameDepots); ++i ) {
     const HL2SB_GameDepot &game = s_GameDepots[i];
     const std::vector<std::string> configured = HL2SB_ConfiguredDepotPaths( game );
     for ( size_t j = 0; j < paths.size(); ++j ) {
       if ( std::find( configured.begin(), configured.end(), paths[j] ) != configured.end() ||
+           HL2SB_IsLocalDepotPath( game, paths[j], localSources ) ||
            HL2SB_IsDepotSearchPath( game, paths[j] ) ) {
         const GamePath entry( paths[j], game.folder );
         if ( std::find( next.begin(), next.end(), entry ) == next.end() ) next.push_back( entry );
@@ -248,12 +484,21 @@ void HL2SB_RefreshGameContentPaths() {
 int HL2SB_EngineGetGames( lua_State *L ) {
   const std::vector<std::string> paths = HL2SB_GameSearchPaths( "GAME" );
   const std::vector<std::string> bases = HL2SB_GameSearchPaths( "BASE_PATH" );
+  const std::vector<HL2SB_ContentSource> &localSources = HL2SB_WindowsLocalContentSources();
   lua_newtable( L );
   for ( int i = 0; i < ARRAYSIZE(s_GameDepots); ++i ) {
-    const HL2SB_GameDepot &game = s_GameDepots[i];
-    bool mounted = false, installed = false, owned = false;
+    HL2SB_GameDepot game = s_GameDepots[i];
+    // A mounted Half-Life: Source directory does not imply HLDM:S is mounted.
+    if ( game.appID == kHalfLifeDeathmatchSourceAppID ) game.extraFolders = "";
+    const bool localInstalled = std::any_of( localSources.begin(), localSources.end(),
+      [&game](const HL2SB_ContentSource &source) { return HL2SB_DepotIncludesSource( game, source ); } );
+    // Offline, the menu treats a usable local installation as available.
+    // A running Steam client can still report ownership independently.
+    bool mounted = false, installed = localInstalled, owned = localInstalled;
     for ( size_t j = 0; j < paths.size(); ++j ) {
-      if ( HL2SB_IsDepotSearchPath( game, paths[j] ) ) mounted = true;
+      // Packaged base assets remain mounted when the external install is toggled off.
+      if ( HL2SB_IsLocalDepotPath( game, paths[j], localSources ) ||
+           HL2SB_IsDepotSearchPath( game, paths[j], !localInstalled ) ) mounted = true;
     }
     // Local installations can exist without being in the active search paths.
     for ( size_t j = 0; j < bases.size(); ++j ) {
@@ -277,9 +522,11 @@ int HL2SB_EngineGetGames( lua_State *L ) {
       ISteamApps *apps = steamapicontext->SteamApps();
       char directory[MAX_PATH] = { 0 };
       owned = apps->BIsSubscribedApp( game.appID );
-      installed = owned && apps->BIsAppInstalled( game.appID ) &&
-        apps->GetAppInstallDir( game.appID, directory, sizeof(directory) ) != 0;
-      mounted = mounted && owned && installed;
+      if ( !localInstalled ) {
+        installed = owned && apps->BIsAppInstalled( game.appID ) &&
+          apps->GetAppInstallDir( game.appID, directory, sizeof(directory) ) != 0;
+        mounted = mounted && owned && installed;
+      }
     }
 #endif
     lua_newtable( L );
@@ -294,16 +541,6 @@ int HL2SB_EngineGetGames( lua_State *L ) {
   return 1;
 }
 
-struct HL2SB_ContentSource {
-  int appID;
-  std::string title, folder, path;
-};
-
-struct HL2SB_ManagedContentPath {
-  std::string folder, path;
-};
-static std::vector<HL2SB_ManagedContentPath> s_ManagedContentPaths;
-
 static bool HL2SB_ContentPathMounted( const std::string &path ) {
   const std::vector<std::string> mounted = HL2SB_GameSearchPaths( "GAME" );
   for ( size_t i = 0; i < mounted.size(); ++i )
@@ -314,57 +551,47 @@ static bool HL2SB_ContentPathMounted( const std::string &path ) {
 static bool HL2SB_ContentSourceMounted( const std::string &path ) {
   const std::vector<std::string> mounted = HL2SB_GameSearchPaths( "GAME" );
   for ( size_t i = 0; i < mounted.size(); ++i )
-    if ( !Q_stricmp( mounted[i].c_str(), path.c_str() ) ||
-         ( !Q_strnicmp( mounted[i].c_str(), path.c_str(), path.size() ) && mounted[i].size() > path.size() && mounted[i][path.size()] == '/' ) ) return true;
+    if ( HL2SB_ContentSourceContainsPath( path, mounted[i] ) ) return true;
   return false;
-}
-
-static void HL2SB_AddContentSource( std::vector<HL2SB_ContentSource> &sources,
-                                  int appID, const char *title, const char *folder,
-                                  const std::string &root ) {
-  std::string path = root + "/" + folder;
-  V_FixSlashes( &path[0], '/' );
-  if ( !filesystem->FileExists( (path + "/gameinfo.txt").c_str(), NULL ) ) return;
-  for ( size_t i = 0; i < sources.size(); ++i )
-    if ( !Q_stricmp( sources[i].path.c_str(), path.c_str() ) ) return;
-  HL2SB_ContentSource source = { appID, title, folder, path };
-  sources.push_back( source );
 }
 
 static std::vector<HL2SB_ContentSource> HL2SB_ContentSources() {
   std::vector<HL2SB_ContentSource> sources;
   const std::vector<std::string> bases = HL2SB_GameSearchPaths( "BASE_PATH" );
+  const std::vector<HL2SB_ContentSource> &localSources = HL2SB_WindowsLocalContentSources();
   for ( int i = 0; i < ARRAYSIZE(s_GameDepots); ++i ) {
     const HL2SB_GameDepot &game = s_GameDepots[i];
-    for ( size_t j = 0; j < bases.size(); ++j )
-      HL2SB_AddContentSource( sources, game.appID, game.title, game.folder, bases[j] );
+    for ( const std::string &base : bases )
+      HL2SB_AddInstalledDepotContent( sources, game, base );
+    bool foundLocalInstall = false;
+    for ( const HL2SB_ContentSource &local : localSources ) {
+      if ( local.appID != game.appID ) continue;
+      HL2SB_AppendContentSource( sources, local );
+      foundLocalInstall = true;
+    }
+    if ( foundLocalInstall ) continue;
 #if !defined(NO_STEAM) && !defined(DISABLE_STEAM)
     if ( steamapicontext && steamapicontext->SteamApps() ) {
       ISteamApps *apps = steamapicontext->SteamApps();
       char root[MAX_PATH] = { 0 };
       if ( apps->BIsAppInstalled( game.appID ) && apps->GetAppInstallDir( game.appID, root, sizeof(root) ) )
-        HL2SB_AddContentSource( sources, game.appID, game.title, game.folder, root );
+        HL2SB_AddInstalledDepotContent( sources, game, root );
     }
 #endif
   }
-  static const struct { int id; const char *title; const char *folder; } episodes[] = {
-    { 380, "Half-Life 2: Episode One", "episodic" },
-    { 420, "Half-Life 2: Episode Two", "ep2" },
-    { 340, "Half-Life 2: Lost Coast", "lostcoast" },
-    { 220, "Half-Life 2", "hl2base" },
-    { 280, "Half-Life: Source", "hls" },
-    { 440, "Team Fortress 2", "tf2" }
-  };
-  for ( int i = 0; i < ARRAYSIZE(episodes); ++i ) {
+  for ( const HL2SB_ContentSubDepot &episode : s_ContentSubDepots ) {
     for ( size_t j = 0; j < bases.size(); ++j )
-      HL2SB_AddContentSource( sources, episodes[i].id, episodes[i].title, episodes[i].folder, bases[j] );
+      HL2SB_AddContentSource( sources, episode.id, episode.title, episode.folder, bases[j] );
+    if ( const HL2SB_ContentSource *local = HL2SB_LocalInstallSource( episode.id, episode.folder ) ) {
+      HL2SB_AppendContentSource( sources, *local );
+      continue;
+    }
 #if !defined(NO_STEAM) && !defined(DISABLE_STEAM)
-    if ( episodes[i].id != 220 && episodes[i].id != 280 && episodes[i].id != 440 &&
-         steamapicontext && steamapicontext->SteamApps() ) {
+    if ( episode.mayUseHalfLife2Root && steamapicontext && steamapicontext->SteamApps() ) {
       char root[MAX_PATH] = { 0 };
       ISteamApps *apps = steamapicontext->SteamApps();
       if ( apps->GetAppInstallDir( 220, root, sizeof(root) ) )
-        HL2SB_AddContentSource( sources, episodes[i].id, episodes[i].title, episodes[i].folder, root );
+        HL2SB_AddContentSource( sources, episode.id, episode.title, episode.folder, root );
     }
 #endif
   }
@@ -397,7 +624,7 @@ int HL2SB_EngineGetContentSources( lua_State *L ) {
   return 1;
 }
 
-static void HL2SB_AddManagedContentPath( const HL2SB_ContentSource &source, const std::string &path ) {
+static void HL2SB_AddManagedContentPath( const std::string &path ) {
     if ( HL2SB_ContentPathMounted( path ) ) return;
     filesystem->AddSearchPath( path.c_str(), "GAME", PATH_ADD_TO_TAIL );
     if ( !HL2SB_ContentPathMounted( path ) ) {
@@ -406,8 +633,6 @@ static void HL2SB_AddManagedContentPath( const HL2SB_ContentSource &source, cons
     }
     filesystem->AddSearchPath( path.c_str(), "HL2SB_CONTENT", PATH_ADD_TO_TAIL );
     filesystem->MarkPathIDByRequestOnly( "HL2SB_CONTENT", true );
-    HL2SB_ManagedContentPath entry = { source.folder, path };
-    s_ManagedContentPaths.push_back( entry );
 }
 
 static void HL2SB_MountContentSource( const HL2SB_ContentSource &source ) {
@@ -429,9 +654,9 @@ static void HL2SB_MountContentSource( const HL2SB_ContentSource &source ) {
       std::string pack = packs[j];
       if ( pack.size() > 8 && !Q_stricmp( pack.c_str() + pack.size() - 8, "_dir.vpk" ) )
         pack.erase( pack.size() - 8, 4 );
-      HL2SB_AddManagedContentPath( source, source.path + "/" + pack );
+      HL2SB_AddManagedContentPath( source.path + "/" + pack );
     }
-    HL2SB_AddManagedContentPath( source, source.path );
+    HL2SB_AddManagedContentPath( source.path );
     HL2SB_RefreshGameContentPaths();
 }
 
@@ -456,12 +681,9 @@ static bool HL2SB_LoadMountDepots( KeyValues *settings ) {
     !Q_stricmp( settings->GetName(), "gamedepotsystem" );
 }
 
-static bool HL2SB_DepotIncludesSource( const HL2SB_GameDepot &depot, const HL2SB_ContentSource &source ) {
-  return source.appID == depot.appID ||
-    ( Q_stricmp( depot.folder, source.folder.c_str() ) && HL2SB_GameFolderMatches( depot, source.folder.c_str() ) );
-}
-
 static bool HL2SB_MountDepotsSelectsSource( KeyValues *settings, const HL2SB_ContentSource &source ) {
+  if ( source.appID == kHalfLifeDeathmatchSourceAppID )
+    return settings->GetBool( "hl1mp" );
   if ( source.appID > 0 && settings->GetBool( source.folder.c_str() ) ) return true;
   for ( int i = 0; i < ARRAYSIZE(s_GameDepots); ++i ) {
     if ( HL2SB_DepotIncludesSource( s_GameDepots[i], source ) && settings->GetBool( s_GameDepots[i].folder ) )
@@ -490,17 +712,38 @@ static std::vector<std::string> HL2SB_LoadLegacyContentSelection( const std::vec
   return selected;
 }
 
+static void HL2SB_ReadGModContentSelection( KeyValues *settings, const std::vector<HL2SB_ContentSource> &sources ) {
+  if ( HL2SB_LoadMountDepots( settings ) ) return;
+  settings->Clear();
+  settings->SetName( "gamedepotsystem" );
+
+  const std::vector<std::string> selected = HL2SB_LoadLegacyContentSelection( sources );
+  for ( const std::string &folder : selected ) settings->SetInt( folder.c_str(), 1 );
+  // An empty existing selection still expresses a choice.
+  if ( filesystem->FileExists( kGModMountDepotsFile, kGModMountDepotsPathID ) ||
+       filesystem->FileExists( "gamecontent.txt", "MOD" ) ) return;
+
+  const std::vector<HL2SB_ContentSource> &localSources = HL2SB_WindowsLocalContentSources();
+  for ( const HL2SB_GameDepot &game : s_GameDepots ) {
+    // These are the three games requested by default in the GMod depot catalog.
+    if ( game.appID != 220 && game.appID != 240 && game.appID != 440 ) continue;
+    for ( const HL2SB_ContentSource &source : localSources )
+      if ( HL2SB_DepotIncludesSource( game, source ) ) {
+        settings->SetInt( game.folder, 1 );
+        break;
+      }
+  }
+}
+
 void HL2SB_MountSelectedGameContent() {
   const std::vector<HL2SB_ContentSource> sources = HL2SB_ContentSources();
   if ( HL2SB_IsGarrysModGameDirectory() ) {
     KeyValuesAD settings( "gamedepotsystem" );
-    if ( HL2SB_LoadMountDepots( settings ) ) {
-      for ( size_t i = 0; i < sources.size(); ++i ) {
-        if ( HL2SB_MountDepotsSelectsSource( settings, sources[i] ) )
-          HL2SB_MountContentSource( sources[i] );
-      }
-      return;
-    }
+    HL2SB_ReadGModContentSelection( settings, sources );
+    for ( const HL2SB_ContentSource &source : sources )
+      if ( HL2SB_MountDepotsSelectsSource( settings, source ) )
+        HL2SB_MountContentSource( source );
+    return;
   }
   const std::vector<std::string> selected = HL2SB_LoadLegacyContentSelection( sources );
   for ( size_t i = 0; i < sources.size(); ++i )
@@ -511,49 +754,55 @@ void HL2SB_MountSelectedGameContent() {
       }
 }
 
-static bool HL2SB_SetContentFolderMounted( const std::vector<HL2SB_ContentSource> &sources,
-                                           const char *folder, bool enabled ) {
-  bool found = false;
+static bool HL2SB_SetContentSourceMounted( const HL2SB_ContentSource &source, bool enabled ) {
   if ( enabled ) {
-    for ( size_t i = 0; i < sources.size(); ++i )
-      if ( !Q_stricmp( folder, sources[i].folder.c_str() ) ) {
-        HL2SB_MountContentSource( sources[i] );
-        found = HL2SB_ContentSourceMounted( sources[i].path ) || found;
-      }
+    HL2SB_MountContentSource( source );
   } else {
-    for ( size_t i = 0; i < sources.size(); ++i )
-      if ( !Q_stricmp( folder, sources[i].folder.c_str() ) ) found = true;
+    // Different Steam installs can expose the same folder name (hl1).
+    // Only unmount paths managed by this system under the selected root.
     const std::vector<std::string> managed = HL2SB_GameSearchPaths( "HL2SB_CONTENT" );
-    for ( size_t i = 0; i < sources.size(); ++i ) {
-      if ( Q_stricmp( folder, sources[i].folder.c_str() ) ) continue;
-      const std::string &root = sources[i].path;
-      for ( size_t j = 0; j < managed.size(); ++j ) {
-        const std::string &path = managed[j];
-        if ( Q_stricmp( path.c_str(), root.c_str() ) &&
-             ( path.size() <= root.size() || Q_strnicmp( path.c_str(), root.c_str(), root.size() ) || path[root.size()] != '/' ) ) continue;
-        filesystem->RemoveSearchPath( path.c_str(), "GAME" );
-        filesystem->RemoveSearchPath( path.c_str(), "HL2SB_CONTENT" );
-      }
-    }
-    for ( size_t i = s_ManagedContentPaths.size(); i > 0; --i ) {
-      if ( Q_stricmp( folder, s_ManagedContentPaths[i-1].folder.c_str() ) ) continue;
-      s_ManagedContentPaths.erase( s_ManagedContentPaths.begin() + i - 1 );
+    for ( const std::string &path : managed ) {
+      if ( !HL2SB_ContentSourceContainsPath( source.path, path ) ) continue;
+      filesystem->RemoveSearchPath( path.c_str(), "GAME" );
+      filesystem->RemoveSearchPath( path.c_str(), "HL2SB_CONTENT" );
     }
     HL2SB_RefreshGameContentPaths();
-    for ( size_t i = 0; i < sources.size(); ++i )
-      if ( !Q_stricmp( folder, sources[i].folder.c_str() ) && HL2SB_ContentSourceMounted( sources[i].path ) ) found = false;
   }
-  return found;
+  return HL2SB_ContentSourceMounted( source.path ) == enabled;
 }
 
 int HL2SB_EngineSetContentMounted( lua_State *L ) {
   const char *folder = luaL_checkstring( L, 1 );
   const bool enabled = lua_toboolean( L, 2 ) != 0;
-  lua_pushboolean( L, HL2SB_SetContentFolderMounted( HL2SB_ContentSources(), folder, enabled ) );
+  bool found = false, success = !enabled;
+  for ( const HL2SB_ContentSource &source : HL2SB_ContentSources() ) {
+    if ( Q_stricmp( folder, source.folder.c_str() ) ) continue;
+    found = true;
+    const bool changed = HL2SB_SetContentSourceMounted( source, enabled );
+    success = enabled ? ( success || changed ) : ( success && changed );
+  }
+  lua_pushboolean( L, found && success );
   return 1;
 }
 
 #ifdef CLIENT_DLL
+static void HL2SB_NotifyGameContentChanged( lua_State *L ) {
+  static bool notifying = false;
+  if ( notifying ) return;
+  const int top = lua_gettop( L );
+  lua_getglobal( L, "hook" );
+  if ( lua_istable( L, -1 ) ) {
+    lua_getfield( L, -1, "Run" );
+    if ( lua_isfunction( L, -1 ) ) {
+      notifying = true;
+      lua_pushliteral( L, "GameContentChanged" );
+      luasrc_pcall( L, 1, 0, 0 );
+      notifying = false;
+    }
+  }
+  lua_settop( L, top );
+}
+
 int HL2SB_EngineSetMounted( lua_State *L ) {
   const lua_Number requested = luaL_checknumber( L, 1 );
   const bool enabled = lua_toboolean( L, 2 ) != 0;
@@ -571,26 +820,35 @@ int HL2SB_EngineSetMounted( lua_State *L ) {
 
   const std::vector<HL2SB_ContentSource> sources = HL2SB_ContentSources();
   KeyValuesAD settings( "gamedepotsystem" );
-  if ( !HL2SB_LoadMountDepots( settings ) ) {
-    settings->Clear();
-    settings->SetName( "gamedepotsystem" );
-    const std::vector<std::string> selected = HL2SB_LoadLegacyContentSelection( sources );
-    for ( size_t i = 0; i < selected.size(); ++i ) settings->SetInt( selected[i].c_str(), 1 );
-  }
+  HL2SB_ReadGModContentSelection( settings, sources );
   if ( enabled ) {
     settings->SetInt( depot->folder, 1 );
-  } else if ( KeyValues *selection = settings->FindKey( depot->folder ) ) {
-    settings->RemoveSubKey( selection );
-    selection->deleteThis();
+  } else {
+    if ( KeyValues *selection = settings->FindKey( depot->folder ) ) {
+      settings->RemoveSubKey( selection );
+      selection->deleteThis();
+    }
+    // A legacy selection can name the game's DLC folders individually.
+    if ( appID == kLeft4Dead2AppID ) {
+      for ( KeyValues *selection = settings->GetFirstValue(); selection; ) {
+        KeyValues *next = selection->GetNextValue();
+        if ( HL2SB_GameFolderMatches( *depot, selection->GetName() ) ) {
+          settings->RemoveSubKey( selection );
+          selection->deleteThis();
+        }
+        selection = next;
+      }
+    }
   }
   if ( !settings->SaveToFile( filesystem, kGModMountDepotsFile, kGModMountDepotsPathID ) ) {
     Warning( "Could not save %s\n", kGModMountDepotsFile );
     return 0;
   }
   for ( size_t i = 0; i < sources.size(); ++i ) {
-    if ( HL2SB_DepotIncludesSource( *depot, sources[i] ) )
-      HL2SB_SetContentFolderMounted( sources, sources[i].folder.c_str(), HL2SB_MountDepotsSelectsSource( settings, sources[i] ) );
+    if ( !HL2SB_DepotIncludesSource( *depot, sources[i] ) ) continue;
+    HL2SB_SetContentSourceMounted( sources[i], HL2SB_MountDepotsSelectsSource( settings, sources[i] ) );
   }
+  HL2SB_NotifyGameContentChanged( L );
   return 0;
 }
 #endif
@@ -980,9 +1238,7 @@ static const luaL_Reg luasrclibs[] = {
   // Commit, LastError -- is Lua in lua/includes/util/sql.lua, which
   // includes/init.lua loads right after util.lua, so this must open first.
   {"sql", luaopen_Sql},
-#ifndef CLIENT_DLL
   {"SaveRestore", luaopen_SaveRestore},
-#endif
   // HL2SB: ported from Experiment: Source.  `Entities` is merged onto the same
   // global table as the Team Sandbox era `ents` (Create/GetByIndex).
   {LUA_ENTITIESLIBNAME, luaopen_Entities},
@@ -1128,6 +1384,7 @@ static const LuaMetatableAlias_t s_LuaMetatableAliases[] = {
   { "Texture",           LUA_ITEXTUREMETANAME },
   { "KeyValuesHandle",   LUA_KEYVALUESLIBNAME },
   { "FileHandle",        "FileHandle_t" },
+  { "PhysObj",           LUA_PHYSICSOBJECTLIBNAME },
   { "PhysicsObject",     LUA_PHYSICSOBJECTLIBNAME },
   { "PhysicsSurfacePropertiesHandle", LUA_PHYSICSSURFACEPROPSLIBNAME },
   { "NetChannelInfo",    LUA_NETCHANNELINFOLIBNAME },
@@ -1432,6 +1689,11 @@ static void luasrc_install_type_names (lua_State *L) {
           lua_pushliteral(L, "__eq");
           lua_rawget(L, -2);
           lua_setfield(L, -3, "__eq");
+
+          // LuaJIT looks up operators directly on the userdata metatable.
+          lua_pushliteral(L, "__concat");
+          lua_rawget(L, -2);
+          lua_setfield(L, -3, "__concat");
         }
         lua_setfield(L, -2, "MetaBaseClass");
       } else
@@ -1589,32 +1851,28 @@ static int lua_game_AddParticles (lua_State *L) {
   const bool bPrecache = false;
 #endif
   if ( pszParticleFile[0] == '\0' ) {
-    lua_pushboolean( L, false );
-    return 1;
+    return 0;
   }
 
   if ( g_pParticleSystemMgr == NULL ) {
     luasrc_LuaWarnMsgF( "[HL2SB] game.AddParticles: particle system manager not ready, '%s' not loaded\n", pszParticleFile );
   }
-  else if ( !filesystem->FileExists( pszParticleFile, "GAME" ) ) {
-    luasrc_LuaWarnMsgF( "[HL2SB] game.AddParticles: '%s' is not in the search paths - its particle systems stay unknown\n", pszParticleFile );
-  }
   else {
+    g_pParticleSystemMgr->ShouldLoadSheets( bPrecache );
+    // The manager resolves PCF variants and reports missing files and parse errors.
     bLoaded = g_pParticleSystemMgr->ReadParticleConfigFile( pszParticleFile, bPrecache, false );
+    NOTE_UNUSED( bLoaded );
+    g_pParticleSystemMgr->DecommitTempMemory();
 
-    if ( !bLoaded ) {
-      luasrc_LuaWarnMsgF( "[HL2SB] game.AddParticles: '%s' exists but could not be parsed\n", pszParticleFile );
-    }
 #ifdef CLIENT_DLL
-    else {
+    if ( bLoaded ) {
       extern void RequestCacheUsedMaterials();
       RequestCacheUsedMaterials();
     }
 #endif
   }
 
-  lua_pushboolean( L, bLoaded );
-  return 1;
+  return 0;
 }
 
 // HL2SB (2026-10-16): ShutDown-time fallback.  The ShutDown hook is raised
@@ -1803,10 +2061,6 @@ static int lua_game_SetTimeScale( lua_State *L ) {
 //     attempt to call a nil value (global 'MsgN')
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
-// HL2SB: Msg/MsgN/Warning/ErrorNoHalt all funnel into luasrc_LuaConsoleMsg, so
-// a script's output is coloured by severity and (with hl2sb_lua_log on) lands
-// in hl2sb_lua.log exactly like the engine's own Lua diagnostics.
-//-----------------------------------------------------------------------------
 static void LuaConcatArgs (lua_State *L, char *pOut, int nOutSize) {
   int nOut = 0;
   pOut[0] = '\0';
@@ -1876,7 +2130,7 @@ static int lua_UnPredictedCurTime (lua_State *L) {
 
 // HL2SB (sbrust): implemented in luamanager.cpp (local prototype, no header
 // churn -- same pattern as HL2SB_CollectLuaError below).
-void luasrc_LuaConsoleMsgColor( const char *pszText, const Color &clr, bool bLog );
+void luasrc_LuaConsoleMsgColor( const char *pszText, const Color &clr );
 
 //-----------------------------------------------------------------------------
 // HL2SB (sbrust): GMod 的 MsgC( Color, ... )。契约（wiki + GMod 行为）：
@@ -1886,7 +2140,7 @@ void luasrc_LuaConsoleMsgColor( const char *pszText, const Color &clr, bool bLog
 //   * 其余参数按 tostring 直接连拼（无分隔符 -- 与 print 的 \t 不同，
 //     `MsgC( c, "HP: ", hp )` 输出 "HP: 100"）；
 //   * 保留调用方提供的换行，支持多次 MsgC 调用拼成同一行；
-//   * 颜色经 luasrc_LuaConsoleMsgColor 直达控制台，整行照旧进 hl2sb_lua.log。
+//   * 颜色经 luasrc_LuaConsoleMsgColor 直达控制台。
 // 首 Color 之前的文本用白色。缓冲写满时按当前颜色提前分片续行，视觉不变。
 //-----------------------------------------------------------------------------
 static int lua_MsgC (lua_State *L) {
@@ -1904,7 +2158,7 @@ static int lua_MsgC (lua_State *L) {
       lua_getfield( L, i, "a" );
       if ( !lua_isnil( L, -4 ) && !lua_isnil( L, -3 ) && !lua_isnil( L, -2 ) ) {
         if ( nSeg > 0 ) {
-          luasrc_LuaConsoleMsgColor( szSegment, curColor, false );
+          luasrc_LuaConsoleMsgColor( szSegment, curColor );
           nSeg = 0;
         }
         curColor = Color( (int)lua_tointeger( L, -4 ), (int)lua_tointeger( L, -3 ),
@@ -1919,7 +2173,7 @@ static int lua_MsgC (lua_State *L) {
     const char *pszText = luaL_tolstring( L, i, &nLength );
     if ( pszText != NULL && nLength > 0 ) {
       if ( nSeg + (int)nLength >= (int)sizeof( szSegment ) - 1 ) {
-        luasrc_LuaConsoleMsgColor( szSegment, curColor, false );
+        luasrc_LuaConsoleMsgColor( szSegment, curColor );
         nSeg = 0;
         szSegment[0] = '\0';
       }
@@ -1929,7 +2183,7 @@ static int lua_MsgC (lua_State *L) {
   }
 
   if ( nSeg > 0 )
-    luasrc_LuaConsoleMsgColor( szSegment, curColor, true );
+    luasrc_LuaConsoleMsgColor( szSegment, curColor );
   return 0;
 }
 
@@ -1961,10 +2215,8 @@ static int lua_Warning (lua_State *L) {
 // Lua traceback, which is the reason GMod scripts reach for it.
 //-----------------------------------------------------------------------------
 static int lua_ErrorNoHalt (lua_State *L) {
-  char szText[4096];
   LuaPushMessageArgs( L, "ErrorNoHalt tostring ERROR" );
-  Q_strncpy( szText, lua_tostring( L, -1 ), sizeof( szText ) );
-  lua_pop( L, 1 );
+  const char *szText = lua_tostring( L, -1 );
   luasrc_LuaConsoleMsg( L, szText, 'E', true );
 
   // HL2SB (2026-09-21): ErrorNoHalt is how GMod addons report soft failures;
@@ -1973,21 +2225,20 @@ static int lua_ErrorNoHalt (lua_State *L) {
   luaL_traceback( L, L, szText, 1 );
   const char *pszReport = lua_tostring( L, -1 );
   HL2SB_DispatchLuaErrorHooks( L, szText, pszReport );
-  lua_pop( L, 1 );
+  lua_pop( L, 2 );
   return 0;
 }
 
 static int lua_ErrorNoHaltWithStack (lua_State *L) {
-  lua_ErrorNoHalt( L );
-
-  // luaL_traceback( L, L, NULL, 1 ) writes "stack traceback:" plus the frames
-  // into a new string on the stack.  NULL for the message is legal in 5.4.
-  luaL_traceback( L, L, NULL, 1 );
-  const char *pszTrace = lua_tostring( L, -1 );
-  if ( pszTrace != NULL )
-    luasrc_LuaConsoleMsg( L, pszTrace, 'E', true );
-  lua_pop( L, 1 );
-
+  // GMod routes this through ErrorFromLua. Capture once and keep hook delivery
+  // independent of the console's repeat limit.
+  LuaPushMessageArgs( L, "ErrorNoHaltWithStack tostring ERROR" );
+  const char *message = lua_tostring( L, -1 );
+  luaL_traceback( L, L, message, 1 );
+  const char *report = lua_tostring( L, -1 );
+  luasrc_LuaErrorMsg( report );
+  HL2SB_DispatchLuaErrorHooks( L, message, report );
+  lua_pop( L, 2 );
   return 0;
 }
 
@@ -2762,17 +3013,17 @@ bool HL2SB_NWReplicatedPushFamily( lua_State *L, int iFamily, int entindex,
 	}
 }
 
-void HL2SB_NWPushReplicatedTable(lua_State *L, int entindex, int tableIndex)
+void HL2SB_NWPushReplicatedTable(lua_State *L, int family, int entindex, int tableIndex)
 {
   tableIndex = lua_absindex(L, tableIndex);
   char prefix[48];
-  Q_snprintf(prefix, sizeof(prefix), "%d|%d|", HL2SB_NWFAMILY_NW, entindex);
+  Q_snprintf(prefix, sizeof(prefix), "%d|%d|", family, entindex);
   const size_t length = Q_strlen(prefix);
   for (unsigned short i = s_NWReplicated.First(); s_NWReplicated.IsValidIndex(i); i = s_NWReplicated.Next(i)) {
     const char *key = s_NWReplicated.GetElementName(i);
     if (Q_strncmp(key, prefix, length) != 0) continue;
     const char *name = key + length;
-    if (HL2SB_NWReplicatedPushFamily(L, HL2SB_NWFAMILY_NW, entindex, name))
+    if (HL2SB_NWReplicatedPushFamily(L, family, entindex, name))
       lua_setfield(L, tableIndex, name);
   }
 }
@@ -2821,6 +3072,16 @@ static void __MsgFunc_HL2SB_NW( bf_read &read )
 	// The hook is answered with the entity, the name, the old value and the
 	// new one.  The old value is read before the update is stored and the new
 	// one after, and the reference skips the hook when the two are equal.
+	extern int OPGM_BeginNW1Proxy( lua_State *L, CBaseEntity *pEntity, const char *name );
+	extern void OPGM_EndNW1Proxy( lua_State *L, CBaseEntity *pEntity, const char *name, int oldSlot );
+	EHANDLE hProxyEntity;
+	int proxyOldSlot = 0;
+	if ( L && iFamily == HL2SB_NWFAMILY_NW )
+	{
+		IClientEntity *pIClient = cl_entitylist->GetClientEntity( entindex );
+		hProxyEntity = pIClient ? pIClient->GetBaseEntity() : NULL;
+		proxyOldSlot = OPGM_BeginNW1Proxy( L, hProxyEntity.Get(), szName );
+	}
 	int iBase = 0;
 	int iOldSlot = 0;
 	if ( L != NULL )
@@ -2897,6 +3158,13 @@ static void __MsgFunc_HL2SB_NW( bf_read &read )
 	// locally written SetNW* default kept shadowing the server value.
 	if ( iFamily == HL2SB_NWFAMILY_NW || iFamily == HL2SB_NWFAMILY_NW2 )
 		HL2SB_NWDropLocalVar( iFamily, entindex, szName );
+	if ( proxyOldSlot )
+	{
+		if ( hProxyEntity.Get() )
+			OPGM_EndNW1Proxy( L, hProxyEntity.Get(), szName, proxyOldSlot );
+		else
+			lua_settop( L, proxyOldSlot - 1 );
+	}
 }
 
 // HL2SB (2026-09-25): "HL2SB_AMMO" user message -- STRING ammoName,
@@ -3081,7 +3349,7 @@ void HL2SB_NWResyncClient (CBasePlayer *pPlayer)
     // The painted-sky driver shows its palette (the decisive signal that the
     // map keyvalues reached the server-side store); every other entity just
     // reports a count.
-    const bool bDetail = ( Q_stristr( pEnt->GetClassname(), "skypaint" ) != NULL );
+    const bool bDetail = hl2sb_dev_msgs.GetBool() && Q_stristr( pEnt->GetClassname(), "skypaint" ) != NULL;
     char szDetail[ 1024 ];
     szDetail[ 0 ] = '\0';
     int nSent = 0;
@@ -3125,8 +3393,9 @@ void HL2SB_NWResyncClient (CBasePlayer *pPlayer)
 
     lua_settop( L, iBase );
 
-    Msg( "[HL2SB] NW resync %s (ent %d): %d variable(s) %s\n",
-         pEnt->GetClassname(), pEnt->entindex(), nSent, szDetail );
+    if ( hl2sb_dev_msgs.GetBool() )
+      Msg( "[HL2SB] NW resync %s (ent %d): %d variable(s) %s\n",
+           pEnt->GetClassname(), pEnt->entindex(), nSent, szDetail );
   }
 
   // HL2SB (2026-10-11, issue #47): the SetNW*/SetNW2* families live in the two
@@ -3222,7 +3491,8 @@ void HL2SB_NWResyncClient (CBasePlayer *pPlayer)
       ++nSent;
     }
 
-    Msg( "[HL2SB] NW resync family %d: %d variable(s)\n", iFamily, nSent );
+    if ( hl2sb_dev_msgs.GetBool() )
+      Msg( "[HL2SB] NW resync family %d: %d variable(s)\n", iFamily, nSent );
   }
 
   lua_settop( L, iBase );		// unconditional restore
@@ -3379,333 +3649,6 @@ static int HL2SB_Lua_EntityNetworkVarGet (lua_State *L) {
 // Parse the entire command stream, including commands after separators.
 int lua_IsConCommandBlocked (lua_State *L) {
   const char *pszText = luaL_checkstring(L, 1);
-  static const char *const blocked[] = {
-    "crosshair_setup",
-    "hud_fastswitch",
-    "hud_quickinfo",
-    "cl_crosshairstyle",
-    "cl_crosshairusealpha",
-    "cl_crosshairgap",
-    "cl_crosshairsize",
-    "cl_crosshairthickness",
-    "cl_crosshairdot",
-    "cl_crosshair_t",
-    "cl_crosshaircolor_r",
-    "cl_crosshaircolor_g",
-    "cl_crosshaircolor_b",
-    "cl_crosshairalpha",
-    "cl_crosshair_drawoutline",
-    "cl_crosshair_outlinethickness",
-    "sensitivity",
-    "cl_enable_loadingurl",
-    "cl_defaultweapon",
-    "cl_autowepswitch",
-    "fps_max",
-    "fps_max_menu",
-    "fps_max_nofocus",
-    "engine_no_focus_sleep",
-    "cl_downloadfilter",
-    "lookspring",
-    "lookstrafe",
-    "m_customaccel",
-    "m_customaccel_exponent",
-    "m_customaccel_scale",
-    "m_customaccel_max",
-    "m_mousespeed",
-    "m_mouseaccel1",
-    "m_mouseaccel2",
-    "m_yaw",
-    "m_pitch",
-    "m_forward",
-    "m_side",
-    "cl_software_cursor",
-    "cl_allowdownload",
-    "cl_allowupload",
-    "cl_logofile",
-    "mat_color_projection",
-    "mat_disable_d3d9ex",
-    "voice_enable",
-    "voice_scale",
-    "voice_avggain",
-    "voice_maxgain",
-    "voice_gain_rate",
-    "voice_gain_downward_multiplier",
-    "voice_gain_target",
-    "voice_gain_max",
-    "voice_fadeouttime",
-    "voice_forcemicrecord",
-    "voice_inputfromfile",
-    "voice_loopback",
-    "voice_modenable",
-    "voice_overdrive",
-    "voice_overdrivefadetime",
-    "voice_recordtofile",
-    "volume",
-    "volume_sfx",
-    "suitvolume",
-    "snd_musicvolume",
-    "snd_gain",
-    "snd_gain_max",
-    "snd_gain_min",
-    "snd_mixahead",
-    "snd_pitchquality",
-    "snd_ducktovolume",
-    "snd_duckerattacktime",
-    "snd_duckerreleasetime",
-    "snd_duckerthreshold",
-    "snd_mute_losefocus",
-    "snd_surround_speakers",
-    "dsp_slow_cpu",
-    "dsp_enhance_stereo",
-    "fov_desired",
-    "crosshair",
-    "cl_chatfilters",
-    "con_enable",
-    "con_bgalpha",
-    "con_border",
-    "con_filter_enable",
-    "con_filter_dupe",
-    "con_filter_text",
-    "con_filter_text_out",
-    "gmod_delete_temp_files",
-    "host_writeconfig",
-    "host_writeconfig_lua",
-    "mat_savechanges",
-    "cl_mouseenable",
-    "skill",
-    "cl_playerspraydisable",
-    "mp_flashlight",
-    "lua_strict",
-    "closecaption",
-    "cc_lang",
-    "cc_subtitles",
-    "cc_linger_time",
-    "cc_predisplay_time",
-    "mp_decals",
-    "muzzleflash_light",
-    "r_ambientboost",
-    "r_ambientmin",
-    "r_ambientfraction",
-    "r_ambientfactor",
-    "r_lightcachemodel",
-    "r_drawlightcache",
-    "zoom_sensitivity_ratio",
-    "cl_rumblescale",
-    "m_filter",
-    "cl_chatfilter_version",
-    "net_maxroutable",
-    "tv_nochat",
-    "windows_speaker_config",
-    "xbox_autothrottle",
-    "xbox_steering_deadzone",
-    "xbox_throttlespoof",
-    "xbox_throttlebias",
-    "func_break_max_pieces",
-    "cl_savescreenshotstosteam",
-    "texture_budget_background_alpha",
-    "texture_budget_panel_bottom_of_history_fraction",
-    "texture_budget_panel_height",
-    "texture_budget_panel_width",
-    "texture_budget_panel_x",
-    "texture_budget_panel_y",
-    "budget_averages_window",
-    "budget_background_alpha",
-    "budget_bargraph_background_alpha",
-    "budget_bargraph_range_ms",
-    "budget_history_numsamplesvisible",
-    "budget_history_range_ms",
-    "budget_panel_bottom_of_history_fraction",
-    "budget_panel_height",
-    "budget_panel_width",
-    "budget_panel_x",
-    "budget_panel_y",
-    "budget_peaks_window",
-    "budget_show_averages",
-    "budget_show_history",
-    "budget_show_peaks",
-    "net_graph",
-    "net_scale",
-    "net_graphheight",
-    "net_graphmsecs",
-    "net_graphpos",
-    "net_graphproportionalfont",
-    "net_graphshowinterp",
-    "net_graphshowlatency",
-    "net_graphsolid",
-    "net_graphtext",
-    "mat_forcehardwaresync",
-    "mat_forceaniso",
-    "mat_picmip",
-    "mat_trilinear",
-    "mat_antialias",
-    "mat_aaquality",
-    "mat_colorcorrection",
-    "mat_hdr_level",
-    "mat_vsync",
-    "mat_reducefillrate",
-    "mat_reduceparticles",
-    "r_shadowrendertotexture",
-    "r_rootlod",
-    "r_waterforceexpensive",
-    "r_waterforcereflectentities",
-    "mat_forcemanagedtextureintohardware",
-    "mat_managedtextures",
-    "mat_monitorgamma",
-    "mat_monitorgamma_tv_enabled",
-    "mat_powersavingsmode",
-    "mat_requires_rt_alloc_first",
-    "mat_supportflashlight",
-    "r_worldlights",
-    "r_teeth",
-    "r_shader_srgb",
-    "mat_dump_rts",
-    "sv_cheats",
-    "mat_setvideomode",
-    "mat_viewportscale",
-    "mat_viewportupscale",
-    "connect",
-    "gm_video",
-    "cancelselect",
-    "gmod_language",
-    "cef_credits",
-    "gmod_tos",
-    "gmod_privacy",
-    "gmod_modding",
-    "gmod_servers",
-    "whereis",
-    "path",
-    "fs_tellmeyoursecrets",
-    "fs_warning_level",
-    "fs_printopenfiles ",
-    "fs_report_sync_opens",
-    "fs_monitor_read_from_pack",
-    "gm_demo_to_video",
-    "mem_force_flush",
-    "scene_flush",
-    "startdemos",
-    "nextdemo",
-    "startmovie",
-    "playdemo",
-    "editdemo",
-    "timedemo",
-    "spike",
-    "timedemoquit",
-    "demo_quitafterplayback",
-    "contimes",
-    "con_drawnotify",
-    "developer",
-    "exec",
-    "bind",
-    "bind_mac",
-    "bindtoggle",
-    "unbind",
-    "unbind_mac",
-    "unbindall",
-    "alias",
-    "ent_fire",
-    "ent_setname",
-    "name",
-    "quit",
-    "quti",
-    "exit",
-    "killserver",
-    "lua_run",
-    "lua_run_cl",
-    "lua_open",
-    "lua_cookieclear",
-    "lua_showerrors_cl",
-    "lua_showerrors_sv",
-    "lua_openscript",
-    "lua_openscript_cl",
-    "lua_redownload",
-    "lua_reloadents",
-    "lua_reloadents_cl",
-    "lua_error_url",
-    "gamemode_reload",
-    "gamemode_reload_cl",
-    "clear",
-    "rcon_password",
-    "rcon_address",
-    "echo",
-    "test_randomchance",
-    "test_startscript",
-    "toggle",
-    "incrementvar",
-    "multvar",
-    "gameui_hide",
-    "gameui_preventescapetoshow",
-    "mat_texture_limit",
-    "mat_crosshair_explorer",
-    "mat_dxlevel",
-    "toggleconsole",
-    "showconsole",
-    "hideconsole",
-    "plugin_load",
-    "sv_logsdir",
-    "sv_logfilename_format",
-    "sv_log_storetime",
-    "logaddress_add",
-    "log",
-    "askconnect_accept",
-    "envmap",
-    "lightprobe",
-    "buildcubemaps",
-    "gameui_show_dialog",
-    "menu_reload",
-    "debug_dump",
-    "servercfgfile",
-    "lservercfgfile",
-    "+voicerecord",
-    "mat_texture_list_txlod_sync",
-    "building_cubemaps",
-    "setinfo",
-    "cl_ignorepackets",
-    "vcr_verbose",
-    "tv_relay",
-    "tv_retry",
-    "+mat_texture_list",
-    "mat_texture_list",
-    "mat_texture_list_content_path",
-    "mat_crosshair_edit",
-    "mat_crosshair_explorer",
-    "startupmenu",
-    "movie_fixwave",
-    "cl_cloud_settings",
-    "stuffcmds",
-    "mat_texture_save_fonts",
-    "load",
-    "physics_budget",
-    "physics_highlight_active",
-    "physics_report_active",
-    "physics_constraints",
-    "physics_debug_entity",
-    "physics_select",
-    "surfaceprop",
-    "cl_particle_stats_start",
-    "cl_particle_stats_stop",
-    "cl_particle_stats_trigger_count",
-    "filesystem_unbuffered_io",
-    "filesystem_buffer_size",
-    "filesystem_native",
-    "filesystem_max_stdio_read",
-    "filesystem_report_buffered_io",
-    "hud_autoreloadscript",
-    "hud_freezecamhide",
-    "hud_reloadscheme",
-    "mat_bufferprimitives",
-    "sdl_displayindex",
-    "snd_buildcache",
-    "__screenshot_internal",
-    "devshots_screenshot",
-    "mem_max_heapsize",
-    "datacachesize",
-    "con_logfile",
-    "vprof_record_start",
-    "vprof_record_stop",
-    "test_loop",
-    "plugin_load",
-    "sv_allow_wait_command",
-  };
   CCommandBuffer buffer;
   buffer.SetWaitEnabled(false);
   buffer.AddText(pszText);
@@ -3716,23 +3659,10 @@ int lua_IsConCommandBlocked (lua_State *L) {
 #else
   const bool bMenuState = false;
 #endif
-  int firstBlocked = 0;
-  if ( bMenuState ) {
-    while ( firstBlocked < ARRAYSIZE(blocked) && Q_stricmp( blocked[firstBlocked], "exec" ) )
-      ++firstBlocked;
-  }
+  const bool bSinglePlayer = !gpGlobals || gpGlobals->maxClients < 2;
   while ( buffer.DequeueNextCommand() ) {
-    const CCommand &args = buffer.GetCommand();
-    if ( args.ArgC() == 0 )
-      continue;
-    if ( (!gpGlobals || gpGlobals->maxClients < 2) && !Q_stricmp(args[0], "retry") )
+    if ( OPGM_IsLuaConsoleCommandBlocked( buffer.GetCommand(), bMenuState, bSinglePlayer ) )
       bBlocked = true;
-    for ( int i = firstBlocked; i < ARRAYSIZE(blocked) && !bBlocked; ++i )
-      if ( !Q_stricmp(args[0], blocked[i]) )
-        bBlocked = true;
-    for ( int i = 1; i < args.ArgC() && !bBlocked; ++i )
-      if ( !Q_stricmp(args[i], "con_logfile") || !Q_stricmp(args[i], "quitnoconfirm") )
-        bBlocked = true;
   }
   buffer.EndProcessingCommands();
   lua_pushboolean(L, bBlocked);
@@ -4596,55 +4526,16 @@ static void HL2SB_RegisterGlobalValues(lua_State *L) {
 }
 
 #ifndef CLIENT_DLL
-extern int HL2SB_LuaSHA256( lua_State *L );
-
-static bool HL2SB_RegisterClientLuaFile( lua_State *state, const char *resolved )
+// Borrow the handle selected by the caller. Resolution, the empty-file
+// diagnostic and manifest generation must all refer to the same file.
+static bool HL2SB_RegisterClientLuaFile( FileHandle_t file, const char *resolved )
 {
-  if ( !networkstringtable || !g_pFullFileSystem ) return false;
+  if ( !file || !networkstringtable || !g_pFullFileSystem ) return false;
   INetworkStringTable *table = networkstringtable->FindTable( "client_lua_files" );
   if ( !table ) return false;
 
-  FileHandle_t file = g_pFullFileSystem->Open( resolved, "rb", "MOD" );
-  if ( !file ) return false;
   const int size = g_pFullFileSystem->Size( file );
-  if ( size <= 0 || size >= 64 * 1024 * 1024 ) {
-    g_pFullFileSystem->Close( file );
-    return false;
-  }
-  CUtlVector<char> contents;
-  contents.SetCount( size + 1 );
-  const int bytesRead = g_pFullFileSystem->Read( contents.Base(), size, file );
-  g_pFullFileSystem->Close( file );
-  if ( bytesRead != size ) return false;
-  contents[size] = '\0';
-
-  const int top = lua_gettop( state );
-  lua_pushcfunction( state, HL2SB_LuaSHA256 );
-  lua_pushlstring( state, contents.Base(), size + 1 );
-  if ( luasrc_pcall( state, 1, 1, 0 ) != 0 ) {
-    lua_settop( state, top );
-    return false;
-  }
-  size_t digestLength = 0;
-  const char *hex = lua_tolstring( state, -1, &digestLength );
-  unsigned char digest[32];
-  if ( !hex || digestLength != 64 ) {
-    lua_settop( state, top );
-    return false;
-  }
-  for ( int i = 0; i < 32; ++i ) {
-    const char a = hex[i * 2];
-    const char b = hex[i * 2 + 1];
-    const int hi = (a >= '0' && a <= '9') ? a - '0' : ((a >= 'a' && a <= 'f') ? a - 'a' + 10 : -1);
-    const int lo = (b >= '0' && b <= '9') ? b - '0' : ((b >= 'a' && b <= 'f') ? b - 'a' + 10 : -1);
-    if ( hi < 0 || lo < 0 ) {
-      lua_settop( state, top );
-      return false;
-    }
-    digest[i] = (unsigned char)((hi << 4) | lo);
-  }
-  lua_settop( state, top );
-
+  if ( size <= 0 || size >= 64 * 1024 * 1024 ) return false;
   const char *name = resolved;
   if ( !Q_strnicmp( name, "lua/", 4 ) ) name += 4;
   else {
@@ -4652,10 +4543,22 @@ static bool HL2SB_RegisterClientLuaFile( lua_State *state, const char *resolved 
     if ( luaRoot ) name = luaRoot + 5;
   }
   if ( !name[0] ) return false;
+
+  CUtlVector<char> contents;
+  contents.SetCount( size + 1 );
+  const int bytesRead = g_pFullFileSystem->Read( contents.Base(), size, file );
+  if ( bytesRead != size ) return false;
+  contents[size] = '\0';
+
+  // Same raw bytes and trailing NUL as engine transfer and client validation.
+  // Different mounts can advertise the same manifest name. Always hash the
+  // selected file and let AddString compare the resulting data.
+  unsigned char digest[32];
+  LuaFileHash( contents.Base(), size + 1, digest );
   return table->AddString( true, name, sizeof(digest), digest ) != INVALID_STRING_INDEX;
 }
 
-static void HL2SB_RegisterClientLuaDirectory( lua_State *state, const char *directory, bool recursive )
+static void HL2SB_RegisterClientLuaDirectory( const char *directory, bool recursive )
 {
   char pattern[MAX_PATH];
   Q_snprintf( pattern, sizeof(pattern), "%s/*", directory );
@@ -4666,11 +4569,15 @@ static void HL2SB_RegisterClientLuaDirectory( lua_State *state, const char *dire
       char path[MAX_PATH];
       Q_snprintf( path, sizeof(path), "%s/%s", directory, entry );
       if ( g_pFullFileSystem->FindIsDirectory( handle ) ) {
-        if ( recursive ) HL2SB_RegisterClientLuaDirectory( state, path, true );
+        if ( recursive ) HL2SB_RegisterClientLuaDirectory( path, true );
       } else {
         const int length = Q_strlen( path );
-        if ( length > 4 && !Q_stricmp( path + length - 4, ".lua" ) && !HL2SB_RegisterClientLuaFile( state, path ) )
-          Warning( "Unable to register client Lua file '%s'\n", path );
+        if ( length > 4 && !Q_stricmp( path + length - 4, ".lua" ) ) {
+          FileHandle_t file = g_pFullFileSystem->Open( path, "rb", "MOD" );
+          const bool registered = HL2SB_RegisterClientLuaFile( file, path );
+          if ( file ) g_pFullFileSystem->Close( file );
+          if ( !registered ) Warning( "Unable to register client Lua file '%s'\n", path );
+        }
       }
     }
     entry = g_pFullFileSystem->FindNext( handle );
@@ -4681,15 +4588,15 @@ static void HL2SB_RegisterClientLuaDirectory( lua_State *state, const char *dire
 void HL2SB_RegisterAutomaticClientLuaFiles( lua_State *state )
 {
   if ( !state || !g_pFullFileSystem ) return;
-  HL2SB_RegisterClientLuaDirectory( state, "lua/autorun", false );
-  HL2SB_RegisterClientLuaDirectory( state, "lua/autorun/client", true );
-  HL2SB_RegisterClientLuaDirectory( state, "lua/matproxy", true );
-  HL2SB_RegisterClientLuaDirectory( state, "lua/postprocess", true );
-  HL2SB_RegisterClientLuaDirectory( state, "lua/vgui", true );
-  HL2SB_RegisterClientLuaDirectory( state, "lua/skins", true );
+  HL2SB_RegisterClientLuaDirectory( "lua/autorun", false );
+  HL2SB_RegisterClientLuaDirectory( "lua/autorun/client", true );
+  HL2SB_RegisterClientLuaDirectory( "lua/matproxy", true );
+  HL2SB_RegisterClientLuaDirectory( "lua/postprocess", true );
+  HL2SB_RegisterClientLuaDirectory( "lua/vgui", true );
+  HL2SB_RegisterClientLuaDirectory( "lua/skins", true );
 }
 #else
-static bool HL2SB_RegisterClientLuaFile( lua_State *, const char * ) { return false; }
+static bool HL2SB_RegisterClientLuaFile( FileHandle_t, const char * ) { return false; }
 #endif
 
 static int luasrc_LocalToWorld (lua_State *L) {
@@ -4819,6 +4726,13 @@ static int luasrc_AddCSLuaFile( lua_State *pL ) {
   char szResolved[ MAX_PATH ] = { 0 };
   char szCandidate[ MAX_PATH ];
   char szNorm[ MAX_PATH ];
+  FileHandle_t file = NULL;
+  const auto tryFile = [&]( const char *path ) {
+    if ( !g_pFullFileSystem ) return false;
+    file = g_pFullFileSystem->Open( path, "rb", "MOD" );
+    if ( file ) Q_strncpy( szResolved, path, sizeof( szResolved ) );
+    return file != NULL;
+  };
 
   // 1. Relative to the calling script (the reference asks for the current
   //    script's directory first).  Chunk names are MOD-relative and already
@@ -4833,9 +4747,7 @@ static int luasrc_AddCSLuaFile( lua_State *pL ) {
       pszSlash[1] = '\0';
       Q_snprintf( szCandidate, sizeof( szCandidate ), "%s%s", szDir, szName );
       HL2SB_CSNormalizeDots( szCandidate, szNorm, sizeof( szNorm ) );
-      if ( g_pFullFileSystem != NULL && g_pFullFileSystem->FileExists( szNorm, "MOD" ) )
-        Q_strncpy( szResolved, szNorm, sizeof( szResolved ) );
-      else
+      if ( !tryFile( szNorm ) )
         luasrc_FindVirtualClassScript( szNorm, szResolved, sizeof( szResolved ) );
     }
   }
@@ -4845,8 +4757,7 @@ static int luasrc_AddCSLuaFile( lua_State *pL ) {
   {
     Q_snprintf( szCandidate, sizeof( szCandidate ), "gamemodes/%s", szName );
     HL2SB_CSNormalizeDots( szCandidate, szNorm, sizeof( szNorm ) );
-    if ( g_pFullFileSystem != NULL && g_pFullFileSystem->FileExists( szNorm, "MOD" ) )
-      Q_strncpy( szResolved, szNorm, sizeof( szResolved ) );
+    tryFile( szNorm );
   }
 
   // 2. The lua search root, then 3. the game root.
@@ -4854,13 +4765,7 @@ static int luasrc_AddCSLuaFile( lua_State *pL ) {
   {
     Q_snprintf( szCandidate, sizeof( szCandidate ), "lua/%s", szName );
     HL2SB_CSNormalizeDots( szCandidate, szNorm, sizeof( szNorm ) );
-    if ( g_pFullFileSystem != NULL && g_pFullFileSystem->FileExists( szNorm, "MOD" ) )
-      Q_strncpy( szResolved, szNorm, sizeof( szResolved ) );
-  }
-  if ( szResolved[0] == '\0' && g_pFullFileSystem != NULL &&
-       g_pFullFileSystem->FileExists( szName, "MOD" ) )
-  {
-    Q_strncpy( szResolved, szName, sizeof( szResolved ) );
+    if ( !tryFile( szNorm ) ) tryFile( szName );
   }
 
   if ( szResolved[0] == '\0' )
@@ -4875,19 +4780,15 @@ static int luasrc_AddCSLuaFile( lua_State *pL ) {
       return HL2SB_CSRaise( pL, "AddCSLuaFile: Couldn't find '%s'", szName );
   }
 
-  if ( g_pFullFileSystem != NULL )
-  {
-    FileHandle_t hFile = g_pFullFileSystem->Open( szResolved, "rb", "MOD" );
-    if ( hFile )
-    {
-      const int nSize = g_pFullFileSystem->Size( hFile );
-      g_pFullFileSystem->Close( hFile );
-      if ( nSize == 0 )
-        return HL2SB_CSRaise( pL, "AddCSLuaFile: Empty file '%s'", szResolved );
-    }
-  }
-
-  if ( !HL2SB_RegisterClientLuaFile( pL, szResolved ) )
+  // A virtual class or implicit caller was resolved by name only.
+  if ( !file && g_pFullFileSystem )
+    file = g_pFullFileSystem->Open( szResolved, "rb", "MOD" );
+  const bool empty = file && g_pFullFileSystem->Size( file ) == 0;
+  const bool registered = !empty && HL2SB_RegisterClientLuaFile( file, szResolved );
+  if ( file ) g_pFullFileSystem->Close( file );
+  if ( empty )
+    return HL2SB_CSRaise( pL, "AddCSLuaFile: Empty file '%s'", szResolved );
+  if ( !registered )
     Warning( "AddCSLuaFile: unable to register '%s'\n", szResolved );
   return 0;
 }
@@ -5102,6 +5003,13 @@ LUALIB_API void luasrc_openlibs (lua_State *L) {
   if ( usermessages->LookupUserMessage( "HL2SB_AMMO" ) == -1 )
     usermessages->Register( "HL2SB_AMMO", -1 );
   usermessages->HookMessage( "HL2SB_AMMO", __MsgFunc_HL2SB_AMMO );
+#endif
+
+  if ( usermessages->LookupUserMessage( "OPGMEntityGibs" ) == -1 )
+    usermessages->Register( "OPGMEntityGibs", -1 );
+#ifdef CLIENT_DLL
+  extern void OPGM_ReceiveEntityGibs( bf_read &message );
+  usermessages->HookMessage( "OPGMEntityGibs", OPGM_ReceiveEntityGibs );
 #endif
 
   /* HL2SB: four GMod globals this engine never had.  All four are LOAD-TIME
@@ -5432,8 +5340,6 @@ LUALIB_API void luasrc_openlibs (lua_State *L) {
   lua_pushcfunction( L, lua_MsgC );
   lua_setglobal( L, "MsgC" );
 
-  /* HL2SB: GMod's bare Warning() -- orange on the console and collected in
-  ** hl2sb_lua.log, i.e. the same treatment as everything else Lua prints. */
   lua_pushcfunction( L, lua_Warning );
   lua_setglobal( L, "Warning" );
 
@@ -5481,8 +5387,61 @@ LUALIB_API void luasrc_openlibs (lua_State *L) {
 //-----------------------------------------------------------------------------
 LUALIB_API int luaopen_ServerAIEnums( lua_State *L )
 {
-  lua_pushinteger( L, SOUND_DANGER );
-  lua_setglobal( L, "SOUND_DANGER" );
+  LUA_SET_ENUM_LIB_BEGIN( L, "NAV" );
+  lua_pushenum_nobare( L, NAV_NONE, "NONE" );
+  lua_pushenum_nobare( L, NAV_GROUND, "GROUND" );
+  lua_pushenum_nobare( L, NAV_JUMP, "JUMP" );
+  lua_pushenum_nobare( L, NAV_FLY, "FLY" );
+  lua_pushenum_nobare( L, NAV_CLIMB, "CLIMB" );
+  LUA_SET_ENUM_LIB_END( L );
+
+  LUA_SET_ENUM_LIB_BEGIN( L, "TASKSTATUS" );
+  lua_pushenum_nobare( L, TASKSTATUS_NEW, "NEW" );
+  lua_pushenum_nobare( L, TASKSTATUS_RUN_MOVE_AND_TASK, "RUN_MOVE_AND_TASK" );
+  lua_pushenum_nobare( L, TASKSTATUS_RUN_MOVE, "RUN_MOVE" );
+  lua_pushenum_nobare( L, TASKSTATUS_RUN_TASK, "RUN_TASK" );
+  lua_pushenum_nobare( L, TASKSTATUS_COMPLETE, "COMPLETE" );
+  LUA_SET_ENUM_LIB_END( L );
+
+  LUA_SET_ENUM_LIB_BEGIN( L, "AIMR" );
+  lua_pushenum_nobare( L, AIMR_BLOCKED_ENTITY, "BLOCKED_ENTITY" );
+  lua_pushenum_nobare( L, AIMR_BLOCKED_WORLD, "BLOCKED_WORLD" );
+  lua_pushenum_nobare( L, AIMR_BLOCKED_NPC, "BLOCKED_NPC" );
+  lua_pushenum_nobare( L, AIMR_ILLEGAL, "ILLEGAL" );
+  lua_pushenum_nobare( L, AIMR_OK, "OK" );
+  lua_pushenum_nobare( L, AIMR_CHANGE_TYPE, "CHANGE_TYPE" );
+  LUA_SET_ENUM_LIB_END( L );
+
+  LUA_SET_ENUM_LIB_BEGIN( L, "SOUND" );
+  lua_pushenum_nobare( L, SOUND_NONE, "NONE" );
+  lua_pushenum_nobare( L, SOUND_COMBAT, "COMBAT" );
+  lua_pushenum_nobare( L, SOUND_WORLD, "WORLD" );
+  lua_pushenum_nobare( L, SOUND_PLAYER, "PLAYER" );
+  lua_pushenum_nobare( L, SOUND_DANGER, "DANGER" );
+  lua_pushenum_nobare( L, SOUND_BULLET_IMPACT, "BULLET_IMPACT" );
+  lua_pushenum_nobare( L, SOUND_CARCASS, "CARCASS" );
+  lua_pushenum_nobare( L, SOUND_MEAT, "MEAT" );
+  lua_pushenum_nobare( L, SOUND_GARBAGE, "GARBAGE" );
+  lua_pushenum_nobare( L, SOUND_THUMPER, "THUMPER" );
+  lua_pushenum_nobare( L, SOUND_BUGBAIT, "BUGBAIT" );
+  lua_pushenum_nobare( L, SOUND_PHYSICS_DANGER, "PHYSICS_DANGER" );
+  lua_pushenum_nobare( L, SOUND_DANGER_SNIPERONLY, "DANGER_SNIPERONLY" );
+  lua_pushenum_nobare( L, SOUND_MOVE_AWAY, "MOVE_AWAY" );
+  lua_pushenum_nobare( L, SOUND_PLAYER_VEHICLE, "PLAYER_VEHICLE" );
+  lua_pushenum_nobare( L, SOUND_READINESS_LOW, "READINESS_LOW" );
+  lua_pushenum_nobare( L, SOUND_READINESS_MEDIUM, "READINESS_MEDIUM" );
+  lua_pushenum_nobare( L, SOUND_READINESS_HIGH, "READINESS_HIGH" );
+  lua_pushenum_nobare( L, SOUND_CONTEXT_FROM_SNIPER, "CONTEXT_FROM_SNIPER" );
+  lua_pushenum_nobare( L, SOUND_CONTEXT_GUNFIRE, "CONTEXT_GUNFIRE" );
+  lua_pushenum_nobare( L, SOUND_CONTEXT_MORTAR, "CONTEXT_MORTAR" );
+  lua_pushenum_nobare( L, SOUND_CONTEXT_COMBINE_ONLY, "CONTEXT_COMBINE_ONLY" );
+  lua_pushenum_nobare( L, SOUND_CONTEXT_REACT_TO_SOURCE, "CONTEXT_REACT_TO_SOURCE" );
+  lua_pushenum_nobare( L, SOUND_CONTEXT_EXPLOSION, "CONTEXT_EXPLOSION" );
+  lua_pushenum_nobare( L, SOUND_CONTEXT_EXCLUDE_COMBINE, "CONTEXT_EXCLUDE_COMBINE" );
+  lua_pushenum_nobare( L, SOUND_CONTEXT_DANGER_APPROACH, "CONTEXT_DANGER_APPROACH" );
+  lua_pushenum_nobare( L, SOUND_CONTEXT_ALLIES_ONLY, "CONTEXT_ALLIES_ONLY" );
+  lua_pushenum_nobare( L, SOUND_CONTEXT_PLAYER_VEHICLE, "CONTEXT_PLAYER_VEHICLE" );
+  LUA_SET_ENUM_LIB_END( L );
 
   LUA_SET_ENUM_LIB_BEGIN( L, "HULL" );
   lua_pushenum( L, HULL_HUMAN, "HUMAN" );
@@ -5607,7 +5566,15 @@ LUALIB_API int luaopen_ServerAIEnums( lua_State *L )
   lua_pushenum( L, 0x00080000, "INNATE_MELEE_ATTACK1" );
   lua_pushenum( L, 0x00100000, "INNATE_MELEE_ATTACK2" );
   lua_pushenum( L, 0x00200000, "USE_WEAPONS" );
+  lua_pushenum_nobare( L, 0x00800000, "ANIMATEDFACE" );
+  lua_pushenum_nobare( L, 0x01000000, "USE_SHOT_REGULATOR" );
   lua_pushenum( L, 0x02000000, "FRIENDLY_DMG_IMMUNE" );
+  lua_pushenum_nobare( L, 0x04000000, "SQUAD" );
+  lua_pushenum_nobare( L, 0x08000000, "DUCK" );
+  lua_pushenum_nobare( L, 0x10000000, "NO_HIT_PLAYER" );
+  lua_pushenum_nobare( L, 0x20000000, "AIM_GUN" );
+  lua_pushenum_nobare( L, 0x40000000, "NO_HIT_SQUADMATES" );
+  lua_pushenum_nobare( L, INT_MIN, "SIMPLE_RADIUS_DAMAGE" );
   LUA_SET_ENUM_LIB_END( L );
 
   return 0;

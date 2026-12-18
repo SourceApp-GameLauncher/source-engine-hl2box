@@ -1170,8 +1170,8 @@ void CGlobalEntityList::OnRemoveEntity( IHandleEntity *pEnt, CBaseHandle handle 
 
 	m_iNumEnts--;
 #if defined( LUA_SDK )
-	extern void HL2SB_ReleaseCachedPlayerHandle( lua_State *L, const CBaseHandle &handle );
-	HL2SB_ReleaseCachedPlayerHandle( L, handle );
+	extern void HL2SB_ReleaseLuaEntityHandle( lua_State *L, const CBaseHandle &handle );
+	HL2SB_ReleaseLuaEntityHandle( L, handle );
 #endif
 }
 
@@ -1717,16 +1717,17 @@ CON_COMMAND(report_simthinklist, "Lists all simulating/thinking entities")
 	if ( !UTIL_IsCommandIssuedByServerAdmin() )
 		return;
 
-	CBaseEntity *pTmp[NUM_ENT_ENTRIES];
-	int count = SimThink_ListCopy( pTmp, ARRAYSIZE(pTmp) );
+	CUtlVector<CBaseEntity *> entities;
+	entities.SetCount( NUM_ENT_ENTRIES );
+	int count = SimThink_ListCopy( entities.Base(), entities.Count() );
 
 	CSortedEntityList list;
 	for ( int i = 0; i < count; i++ )
 	{
-		if ( !pTmp[i] )
+		if ( !entities[i] )
 			continue;
 
-		list.AddEntityToList( pTmp[i] );
+		list.AddEntityToList( entities[i] );
 	}
 	list.ReportEntityList();
 }

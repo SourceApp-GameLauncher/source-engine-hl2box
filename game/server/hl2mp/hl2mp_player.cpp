@@ -135,6 +135,7 @@ LINK_ENTITY_TO_CLASS( info_player_allies, CPointEntity );
 LINK_ENTITY_TO_CLASS( info_player_axis, CPointEntity );
 #endif
 IMPLEMENT_SERVERCLASS_ST(CHL2MP_Player, DT_HL2MP_Player)
+	SendPropBool( SENDINFO( m_fIsWalking ) ),
 	SendPropAngle( SENDINFO_VECTORELEM(m_angEyeAngles, 0), 11, SPROP_CHANGES_OFTEN ),
 	SendPropAngle( SENDINFO_VECTORELEM(m_angEyeAngles, 1), 11, SPROP_CHANGES_OFTEN ),
 	SendPropEHandle( SENDINFO( m_hRagdoll ) ),
@@ -585,6 +586,11 @@ void CHL2MP_Player::PickDefaultSpawnTeam( void )
 //-----------------------------------------------------------------------------
 void CHL2MP_Player::Spawn(void)
 {
+#ifdef LUA_SDK
+	// Detach the previous life's flame before spawn hooks can ignite the player again.
+	Extinguish();
+#endif
+
 	// A new life no longer owns the previous death ragdoll.
 	if ( m_hRagdoll )
 	{
@@ -598,6 +604,12 @@ void CHL2MP_Player::Spawn(void)
 	PickDefaultSpawnTeam();
 
 	BaseClass::Spawn();
+
+#ifdef LUA_SDK
+	// Base spawn creates slot zero. Scripted weapons can attach additional viewmodels.
+	for ( int i = 1; i < MAX_VIEWMODELS; ++i )
+		CreateViewModel( i );
+#endif
 	
 	if ( !IsObserver() )
 	{
@@ -1313,15 +1325,14 @@ void CHL2MP_Player::HL2SB_AnimSetGestureSequence( int iSlot, int iSequence )
 }
 
 // GMod movement: players run at SetRunSpeed (400) and drop to SetWalkSpeed
-// (150) only while the walk key is held.  This supersedes the CHL2 PreThink
-// walk/sprint MaxSpeed writes (hl2_walkspeed / hl2_normspeed /
-// hl2_sprintspeed), matching GMod's player-class-driven speeds.
+// (150) when the walk state is active. Use the class-configured speeds
+// for both the native walk input and the Lua walking entry points.
 float CHL2MP_Player::GetPlayerMaxSpeed( void )
 {
 	if ( IsObserver() || !IsAlive() )
 		return BaseClass::GetPlayerMaxSpeed();
 
-	if ( m_nButtons & IN_WALK )
+	if ( OPGMCanWalk() && IsWalking() )
 		return m_flHL2SBWalkSpeed;
 
 	return m_flHL2SBRunSpeed;
@@ -1610,7 +1621,8 @@ bool CHL2MP_Player::ShouldRunRateLimitedCommand( const CCommand &args )
 
 void CHL2MP_Player::CreateViewModel( int index /*=0*/ )
 {
-	Assert( index >= 0 && index < MAX_VIEWMODELS );
+	if ( index < 0 || index >= MAX_VIEWMODELS )
+		return;
 
 	if ( GetViewModel( index ) )
 		return;
@@ -1802,18 +1814,6 @@ void CHL2MP_Player::Weapon_Drop( CBaseCombatWeapon *pWeapon, const Vector *pvecT
 		}
 	}
 
-	// HL2SB GMod compat (2026-09-23): SWEP:OnDrop( owner ) -- "called when
-	// weapon is dropped by Player:DropWeapon"; handed the dropping owner,
-	// fired BEFORE the engine drop so the script still sees itself carried.
-#if defined( LUA_SDK )
-	if ( pWeapon != NULL && pWeapon->IsScripted() && L != NULL )
-	{
-		BEGIN_LUA_CALL_WEAPON_HOOK( "OnDrop", pWeapon );
-			lua_pushentity( L, this );
-		END_LUA_CALL_WEAPON_HOOK( 1, 0 );
-	}
-#endif
-
 	BaseClass::Weapon_Drop( pWeapon, pvecTarget, pVelocity );
 }
 
@@ -1825,7 +1825,7 @@ void CHL2MP_Player::DetonateTripmines( void )
 	while ((pEntity = gEntList.FindEntityByClassname( pEntity, "npc_satchel" )) != NULL)
 	{
 		CSatchelCharge *pSatchel = dynamic_cast<CSatchelCharge *>(pEntity);
-		if (pSatchel->m_bIsLive && pSatchel->GetThrower() == this )
+		if ( pSatchel != NULL && pSatchel->m_bIsLive && pSatchel->GetThrower() == this )
 		{
 			g_EventQueue.AddEvent( pSatchel, "Explode", 0.20, this, this );
 		}
@@ -2025,25 +2025,31 @@ CBaseEntity* CHL2MP_Player::EntSelectSpawnPoint( void )
 	const char *pSpawnpointName = "info_player_deathmatch";
 
 #if defined ( LUA_SDK )
-	// HL2SB GMod compat (2026-10-08): GM:PlayerSelectSpawn( ply, transition ).
-	// GMod's C++ asks the gamemode before its own spawn-point logic and takes
-	// a returned entity as the whole answer (nil keeps the engine path).  This
-	// engine's C++ spawn selection stays authoritative for nil answers, so the
-	// base gamemode's Lua implementation and this block can coexist.
+	// A successful nil result from a gamemode with PlayerSelectSpawn means
+	// "keep the existing position". Retain native selection if dispatch failed.
+	if ( ThreadInMainThread() && g_bLuaInitialized && L && lua_checkstack( L, 32 ) )
 	{
-		CBaseEntity *pLuaSpot = NULL;
-
-		BEGIN_LUA_CALL_HOOK( "PlayerSelectSpawn" );
+		const int top = lua_gettop( L );
+		bool keepPosition = false;
+		lua_getglobal( L, "hook" );
+		if ( luasrc_PushScriptField( L, -1, "Call" ) )
+		{
+			lua_pushliteral( L, "PlayerSelectSpawn" );
+			lua_getglobal( L, "_GAMEMODE" );
 			lua_pushplayer( L, this );
-			lua_pushboolean( L, 0 );	// transition: this path has none
-			END_LUA_CALL_HOOK( 2, 1 );
-		if ( L != NULL && lua_isnil( L, -1 ) == 0 && lua_isuserdata( L, -1 ) )
-			pLuaSpot = lua_toentity( L, -1 );
-		if ( L != NULL )
-			lua_pop( L, 1 );
-
-		if ( pLuaSpot != NULL )
-			return pLuaSpot;
+			lua_pushboolean( L, 0 );
+			if ( luasrc_pcall_named( L, 4, 1, 0, "GM", "PlayerSelectSpawn" ) == 0 )
+			{
+				extern bool HL2SB_IsEntityUserdata( lua_State *, int );
+				if ( HL2SB_IsEntityUserdata( L, -1 ) )
+					pSpot = lua_toentity( L, -1 );
+				else if ( lua_isnil( L, -1 ) )
+					keepPosition = HL2SB_HasPlayerGamemodeMethod( "PlayerSelectSpawn" );
+			}
+		}
+		lua_settop( L, top );
+		if ( pSpot || keepPosition )
+			return pSpot;
 	}
 #endif
 

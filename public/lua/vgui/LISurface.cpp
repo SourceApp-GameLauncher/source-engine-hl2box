@@ -41,6 +41,8 @@ extern vgui::IInputInternal *g_InputInternal;
 // memdbgon must be the last include file in a .cpp file!!!
 #include "tier0/memdbgon.h"
 
+extern ConVar hl2sb_dev_msgs;
+
 using namespace vgui;
 
 // GMod HUDs pass Lua numbers even when ISurface needs pixels or byte colors.
@@ -339,7 +341,7 @@ static int surface_CreateFont (lua_State *L) {
     bSet = surface()->SetFontGlyphSet( hFont, szFace, iTall, 400, iBlur, iScanlines,
                                        iFlags & ~vgui::ISurface::FONTFLAG_ANTIALIAS );
 
-    if ( bSet )
+    if ( bSet && hl2sb_dev_msgs.GetBool() )
     {
       Msg( "[HL2SB] surface.CreateFont( \"%s\" ): face \"%s\" only resolved without "
            "antialias/weight\n", szName, szFace );
@@ -872,9 +874,7 @@ static int HL2SB_gui_ScreenHeight (lua_State *L) {
 }
 
 static int HL2SB_gui_IsConsoleVisible (lua_State *L) {
-  // GMod scripts use this to stop drawing while the console is up; the engine
-  // console's visibility is not exposed through ISurface, so answer "no".
-  lua_pushboolean(L, 0);
+  lua_pushboolean(L, engine && engine->Con_IsVisible());
   return 1;
 }
 

@@ -439,6 +439,11 @@ extern void HL2SB_SetCustomCollisionCheck(C_BaseEntity *entity, bool enabled);
 static void RecvProxy_CustomCollisionCheck(const CRecvProxyData *data, void *entity, void *) {
 	HL2SB_SetCustomCollisionCheck((C_BaseEntity *)entity, data->m_Value.m_Int != 0);
 }
+extern void OPGM_SetShouldServerRagdoll( C_BaseEntity *entity, bool enabled );
+static void OPGM_ReceiveServerRagdoll( const CRecvProxyData *data, void *entity, void * )
+{
+	OPGM_SetShouldServerRagdoll( (C_BaseEntity *)entity, data->m_Value.m_Int != 0 );
+}
 static void RecvProxy_SpawnEffect(const CRecvProxyData *data, void *entity, void *) {
 	HL2SB_ReceiveSpawnEffect((C_BaseEntity *)entity, data->m_Value.m_Int != 0);
 }
@@ -563,6 +568,7 @@ BEGIN_RECV_TABLE_NOBASE(C_BaseEntity, DT_BaseEntity)
 #ifdef LUA_SDK
 	RecvPropInt("m_bLuaCustomCollisionCheck", 0, sizeof(int), 0, RecvProxy_CustomCollisionCheck),
 	RecvPropInt("m_iCreationID", 0, sizeof(int), 0, RecvProxy_CreationID),
+	RecvPropInt( "m_bOPGMServerRagdoll", 0, sizeof(int), 0, OPGM_ReceiveServerRagdoll ),
 	RecvPropInt("m_bSpawnEffect", 0, sizeof(int), 0, RecvProxy_SpawnEffect),
 	RecvPropFloat("m_flSpawnEffectCreationTime", 0, sizeof(float), 0, RecvProxy_SpawnEffectTime),
 #endif
@@ -1067,6 +1073,7 @@ C_BaseEntity::C_BaseEntity() :
 	// HL2SB GMod compat: Entity:SetRenderBounds() - no override until a script asks
 	// for one (see PushScriptedRenderBounds in c_baseentity.h).
 	m_bScriptedRenderBounds = false;
+	m_bScriptedRenderOrigin = m_bScriptedRenderAngles = false;
 	m_vecScriptedRenderBoundsMin.Init();
 	m_vecScriptedRenderBoundsMax.Init();
 
@@ -1147,15 +1154,6 @@ C_BaseEntity::~C_BaseEntity()
 #endif
 	RemoveFromInterpolationList();
 	RemoveFromTeleportList();
-#if defined( LUA_SDK )
-	if ( L != NULL )
-	{
-		lua_unref( L, m_nTableReference );
-	}
-	// HL2SB: the released slot becomes a tombstone NUMBER until the registry
-	// reuses it - a resurrected or pooled successor must not inherit it.
-	m_nTableReference = LUA_NOREF;
-#endif
 }
 
 void C_BaseEntity::Clear( void )
@@ -1385,6 +1383,14 @@ void C_BaseEntity::Term()
 	RemoveFromLeafSystem();
 
 	RemoveFromAimEntsList();
+#if defined( LUA_SDK )
+	// C_World::Release terminates the entity but keeps it for the next map.
+	// Its old registry index must not survive the current Lua state.
+	if ( L && m_nTableReference > 0 && lua_isrefvalid( L, m_nTableReference ) )
+		lua_unref( L, m_nTableReference );
+	m_bScriptedRenderOrigin = m_bScriptedRenderAngles = false;
+	m_nTableReference = LUA_NOREF;
+#endif
 }
 
 
@@ -1816,46 +1822,32 @@ int C_BaseEntity::GetSoundSourceIndex() const
 //-----------------------------------------------------------------------------
 // Get render origin and angles
 //-----------------------------------------------------------------------------
+// Particle worker traces also query these transforms. Copy overrides on
+// Lua assignment so the render getters never touch the VM or its userdata.
+void C_BaseEntity::UpdateScriptedRenderTransform( lua_State *state, const char *field, int value )
+{
+	if ( !Q_strcmp( field, "m_RenderOrigin" ) )
+	{
+		m_bScriptedRenderOrigin = luaL_testudata( state, value, "Vector" ) != NULL;
+		if ( m_bScriptedRenderOrigin )
+			m_vecScriptedRenderOrigin = luaL_checkvector( state, value );
+	}
+	else if ( !Q_strcmp( field, "m_RenderAngles" ) )
+	{
+		m_bScriptedRenderAngles = luaL_testudata( state, value, "Angle" ) != NULL;
+		if ( m_bScriptedRenderAngles )
+			m_angScriptedRenderAngles = luaL_checkangle( state, value );
+	}
+}
+
 const Vector& C_BaseEntity::GetRenderOrigin( void )
 {
-	if ( L != NULL && m_nTableReference >= 0 && lua_isrefvalid( L, m_nTableReference ) )
-	{
-		lua_getref( L, m_nTableReference );
-		if ( lua_istable( L, -1 ) )
-		{
-			lua_getfield( L, -1, "m_RenderOrigin" );
-			if ( luaL_testudata( L, -1, "Vector" ) != NULL )
-			{
-				const Vector& res = luaL_checkvector( L, -1 );
-				lua_pop( L, 2 );
-				return res;
-			}
-			lua_pop( L, 1 );
-		}
-		lua_pop( L, 1 );
-	}
-	return GetAbsOrigin();
+	return m_bScriptedRenderOrigin ? m_vecScriptedRenderOrigin : GetAbsOrigin();
 }
 
 const QAngle& C_BaseEntity::GetRenderAngles( void )
 {
-	if ( L != NULL && m_nTableReference >= 0 && lua_isrefvalid( L, m_nTableReference ) )
-	{
-		lua_getref( L, m_nTableReference );
-		if ( lua_istable( L, -1 ) )
-		{
-			lua_getfield( L, -1, "m_RenderAngles" );
-			if ( luaL_testudata( L, -1, "Angle" ) != NULL )
-			{
-				const QAngle& res = luaL_checkangle( L, -1 );
-				lua_pop( L, 2 );
-				return res;
-			}
-			lua_pop( L, 1 );
-		}
-		lua_pop( L, 1 );
-	}
-	return GetAbsAngles();
+	return m_bScriptedRenderAngles ? m_angScriptedRenderAngles : GetAbsAngles();
 }
 
 const matrix3x4_t &C_BaseEntity::RenderableToWorldTransform()
@@ -4522,6 +4514,10 @@ void C_BaseEntity::SetLocalAngles( const QAngle& angles )
 		// This will cause the velocities of all children to need recomputation
 		InvalidatePhysicsRecursive( ANGLES_CHANGED );
 		m_angRotation = angles;
+#ifdef LUA_SDK
+		extern void OPGM_RunClientAngleCallbacks( C_BaseEntity *entity );
+		OPGM_RunClientAngleCallbacks( this );
+#endif
 	}
 }
 
@@ -4533,6 +4529,10 @@ void C_BaseEntity::SetLocalAnglesDim( int iDim, vec_t flValue )
 		// This will cause the velocities of all children to need recomputation
 		InvalidatePhysicsRecursive( ANGLES_CHANGED );
 		m_angRotation[iDim] = flValue;
+#ifdef LUA_SDK
+		extern void OPGM_RunClientAngleCallbacks( C_BaseEntity *entity );
+		OPGM_RunClientAngleCallbacks( this );
+#endif
 	}
 }
 
@@ -5458,6 +5458,25 @@ struct HL2SB_RenderMatrixState
 };
 
 static CUtlVector<HL2SB_RenderMatrixState> g_HL2SB_RenderMatrices;
+static CUtlVector<EHANDLE> s_OPGMLegacyTransforms;
+
+bool OPGM_GetLegacyTransform( C_BaseEntity *entity )
+{
+	return s_OPGMLegacyTransforms.Find( EHANDLE( entity ) ) != -1;
+}
+
+void OPGM_SetLegacyTransform( C_BaseEntity *entity, bool enabled )
+{
+	const EHANDLE handle( entity );
+	const int i = s_OPGMLegacyTransforms.Find( handle );
+	if ( enabled )
+	{
+		if ( i == -1 && !entity->IsMarkedForDeletion() )
+			s_OPGMLegacyTransforms.AddToTail( handle );
+	}
+	else if ( i != -1 )
+		s_OPGMLegacyTransforms.FastRemove( i );
+}
 
 // pMatrix == NULL clears the matrix stored for this entity.
 void HL2SB_RenderMatrix_Set( C_BaseEntity *pEntity, const VMatrix *pMatrix )
@@ -5547,6 +5566,7 @@ void C_BaseEntity::UpdateOnRemove( void )
 	// HL2SB GMod compat: never leave an EnableMatrix entry behind - the entity
 	// memory (and its entity index) may be handed to the next entity.
 	HL2SB_RenderMatrix_Clear( this );
+	OPGM_SetLegacyTransform( this, false );
 }
 
 //-----------------------------------------------------------------------------

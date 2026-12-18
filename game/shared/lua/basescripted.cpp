@@ -28,6 +28,7 @@
 #ifndef CLIENT_DLL
 // HL2SB: gamevcollisionevent_t, for ENT:PhysicsCollide.
 #include "physics.h"
+#include "luanpc.h"
 #include "luanextbot.h"	// HL2SB: IsLuaNextBot -- nextbots bind via LoadNextBotScript, not here
 #endif
 
@@ -57,8 +58,94 @@ static C_BaseEntity *CCBaseScriptedFactory( void )
 #endif
 
 #ifndef CLIENT_DLL
+BEGIN_DATADESC( CBaseScripted )
+	DEFINE_EMBEDDED( m_BoneFollowerManager ),
+END_DATADESC()
+
 static CUtlDict< CEntityFactory<CBaseScripted>*, unsigned short > m_EntityFactoryDatabase;
 #endif
+
+bool LuaNPCPrepareTable( CBaseEntity *pEntity, const char *pszClassName )
+{
+	if ( !L || !pEntity || !pszClassName || !*pszClassName || !lua_checkstack( L, 32 ) )
+		return false;
+
+	const int top = lua_gettop( L );
+	lua_getglobal( L, "scripted_ents" );
+	if ( !luasrc_PushScriptField( L, -1, "Get" ) )
+	{
+		lua_settop( L, top );
+		return false;
+	}
+	lua_pushstring( L, pszClassName );
+	if ( luasrc_pcall( L, 1, 1, 0 ) != 0 || !lua_istable( L, -1 ) )
+	{
+		lua_settop( L, top );
+		return false;
+	}
+
+	// OnEntityCreated may already have stored instance fields. Keep that
+	// table alive for any references held by listeners, filling only gaps.
+	const int defaults = lua_gettop( L );
+	if ( pEntity->m_nTableReference >= 0 )
+		lua_getref( L, pEntity->m_nTableReference );
+	else
+		lua_pushnil( L );
+	if ( lua_istable( L, -1 ) )
+	{
+		const int instance = lua_gettop( L );
+		lua_pushnil( L );
+		while ( lua_next( L, defaults ) )
+		{
+			lua_pushvalue( L, -2 );
+			lua_rawget( L, instance );
+			const bool missing = lua_isnil( L, -1 );
+			lua_pop( L, 1 );
+			if ( missing )
+			{
+				lua_pushvalue( L, -2 );
+				lua_pushvalue( L, -2 );
+				lua_rawset( L, instance );
+			}
+			lua_pop( L, 1 );
+		}
+	}
+	else
+	{
+		lua_pop( L, 1 );
+		lua_pushvalue( L, defaults );
+		pEntity->m_nTableReference = luaL_ref( L, LUA_REGISTRYINDEX );
+	}
+	lua_pushliteral( L, "ClassName" );
+	lua_pushstring( L, pszClassName );
+	lua_rawset( L, -3 );
+	lua_settop( L, top );
+	return true;
+}
+
+bool LuaNPCBindTable( CBaseEntity *pEntity, const char *pszClassName )
+{
+	if ( !pEntity || !L || !lua_checkstack( L, 32 ) )
+		return false;
+	if ( pszClassName && !LuaNPCPrepareTable( pEntity, pszClassName ) )
+		return false;
+	if ( pEntity->m_nTableReference < 0 )
+		return false;
+	const int top = lua_gettop( L );
+	lua_getref( L, pEntity->m_nTableReference );
+	if ( !lua_istable( L, -1 ) )
+	{
+		lua_settop( L, top );
+		return false;
+	}
+	lua_pushliteral( L, "Entity" );
+	lua_pushentity( L, pEntity );
+	lua_rawset( L, -3 );
+	lua_settop( L, top );
+	extern void HL2SB_InstallScriptDataTables( lua_State *, CBaseEntity * );
+	HL2SB_InstallScriptDataTables( L, pEntity );
+	return true;
+}
 
 void RegisterScriptedEntity( const char *className )
 {
@@ -75,6 +162,8 @@ void RegisterScriptedEntity( const char *className )
 	{
 		return;
 	}
+	if ( RegisterLuaNPC( className ) )
+		return;
 
 	unsigned short lookup = m_EntityFactoryDatabase.Find( className );
 	if ( lookup != m_EntityFactoryDatabase.InvalidIndex() )
@@ -101,6 +190,7 @@ void ResetEntityFactoryDatabase( void )
 		delete m_EntityFactoryDatabase[ i ];
 	}
 	m_EntityFactoryDatabase.RemoveAll();
+	ResetLuaNPCFactories();
 #endif
 }
 
@@ -274,7 +364,6 @@ void CBaseScripted::LoadScriptedEntity( void )
         lua_remove( L, -2 );
         lua_pushstring( L, pszScriptClass );
         lua_newtable( L );
-        const int instanceTable = lua_gettop( L );
         if ( luasrc_pcall( L, 2, 1, 0 ) == 0 && lua_istable( L, -1 ) )
         {
           // Keep runtime scripted_ents overrides while filling any missing
@@ -286,7 +375,8 @@ void CBaseScripted::LoadScriptedEntity( void )
         }
         else
         {
-          lua_settop( L, instanceTable - 1 );
+          // The call consumed the function and both arguments. Keep only the legacy slot.
+          lua_settop( L, leaf );
         }
       }
       else
@@ -465,10 +555,9 @@ void CBaseScripted::InitScriptedEntity( bool bCallInitialize, bool bRestoring )
 		lua_pop( L, 1 );
 	}
 #ifndef CLIENT_DLL
-	// Apply type defaults once, before script setup. A later Spawn must retain
-	// explicit state configured between ents.Create and Spawn, including hands
-	// attached to a viewmodel by the original Player:SetupHands.
-	if ( !bRestoring && lua_istable( L, -1 ) && !bSeeded )
+	// CSENT_anim leaves movement and solidity to the caller or PhysicsInit.
+	// A parented EF_BONEMERGE child needs MOVETYPE_NONE to follow its parent.
+	if ( !bRestoring && bCallInitialize && lua_istable( L, -1 ) )
 	{
 		luasrc_PushScriptField( L, -1, "Type" );
 		const bool hasType = lua_type( L, -1 ) == LUA_TSTRING;
@@ -480,10 +569,17 @@ void CBaseScripted::InitScriptedEntity( bool bCallInitialize, bool bRestoring )
 			isAnimating = lua_type( L, -1 ) == LUA_TSTRING && !Q_stricmp( lua_tostring( L, -1 ), "base_anim" );
 			lua_pop( L, 1 );
 		}
-		if ( isAnimating )
+
+		// CSENT_anim prepares its model at Spawn, before the Lua Initialize
+		// callback. Keep models assigned by the caller, including dynamic ones.
+		if ( isAnimating && ( GetModelIndex() == 0 || GetModelIndex() == -1 ) )
 		{
-			if ( GetSolid() == SOLID_NONE ) SetSolid( SOLID_VPHYSICS );
-			if ( GetMoveType() == MOVETYPE_NONE ) SetMoveType( MOVETYPE_VPHYSICS );
+			const char *pszModel = STRING( GetModelName() );
+			if ( !pszModel || !*pszModel )
+				pszModel = "models/error.mdl";
+			if ( modelinfo->GetModelIndex( pszModel ) == -1 )
+				PrecacheModel( pszModel );
+			SetModel( pszModel );
 		}
 	}
 #endif
@@ -585,7 +681,15 @@ int CBaseScripted::Save( ISave &save )
 void CBaseScripted::BindAfterRestore()
 {
 #ifdef LUA_SDK
-	if ( L && ( m_nTableReference < 0 || !lua_isrefvalid( L, m_nTableReference ) ) )
+	if ( !L )
+		return;
+
+	// GetTable and creation hooks can allocate an instance before restore.
+	// Only a class bind publishes the scripted name needed by the client.
+	if ( m_nTableReference >= 0 && !lua_isrefvalid( L, m_nTableReference ) )
+		m_nTableReference = LUA_NOREF;
+	if ( m_nTableReference < 0 || !m_iScriptedClassname.Get()[0] ||
+		 Q_stricmp( m_iScriptedClassname.Get(), GetClassname() ) )
 		InitScriptedEntity( false, true );
 #endif
 }
@@ -986,7 +1090,14 @@ void CBaseScripted::Spawn( void )
 {
 	BaseClass::Spawn();
 
-#ifndef CLIENT_DLL
+#ifdef CLIENT_DLL
+	// Locally created entities never receive a network creation update.
+	if ( entindex() < 0 && m_nTableReference >= 0 )
+	{
+		BEGIN_LUA_CALL_ENTITY_METHOD( "Initialize" );
+		END_LUA_CALL_ENTITY_METHOD( 0, 0 );
+	}
+#else
 	// HL2SB GMod compat: a scripted entity reaches the client even with no model.
 	//
 	// CBaseEntity::UpdateTransmitState() drops anything without a model index or
@@ -1052,7 +1163,9 @@ void CBaseScripted::Precache( void )
 bool CBaseScripted::KeyValue( const char *szKeyName, const char *szValue )
 {
 #ifdef LUA_SDK
-	if ( L != NULL && m_nTableReference < 0 )
+	// OnEntityCreated can allocate a table before the script class is bound.
+	// Bind before dispatching the first map key, preserving that instance.
+	if ( L != NULL && ( m_nTableReference < 0 || !m_iScriptedClassname.Get()[0] ) )
 	{
 		// nextbots bind through CLuaNextBot::LoadNextBotScript instead
 		// (same guard as the bFreshBind branch in InitScriptedEntity).
@@ -1220,6 +1333,21 @@ void CBaseScripted::Think()
 		// script returned true without a NextThink: think again ASAP
 		SetNextThink( gpGlobals->curtime );
 	}
+
+	// Read after Think: a script can switch automatic animation at runtime.
+	// Advancing animation time also latches networked poses on the client.
+	if ( !IsMarkedForDeletion() && m_nTableReference >= 0 && lua_isrefvalid( L, m_nTableReference ) )
+	{
+		lua_getref( L, m_nTableReference );
+		luasrc_PushScriptField( L, -1, "AutomaticFrameAdvance" );
+		const bool advance = lua_toboolean( L, -1 ) != 0;
+		lua_pop( L, 2 );
+		if ( advance && GetModelPtr() )
+		{
+			StudioFrameAdvance();
+			DispatchAnimEvents( this );
+		}
+	}
 #endif
 #endif
 }
@@ -1281,6 +1409,13 @@ void CBaseScripted::VPhysicsUpdate( IPhysicsObject *pPhysics )
 // The table carries GMod's documented keys.  (The script here only reads self,
 // but the shape is what addons are written against.)
 //-----------------------------------------------------------------------------
+static bool s_bInLuaPhysicsCollide = false;
+
+bool HL2SB_InLuaPhysicsCollide()
+{
+	return s_bInLuaPhysicsCollide;
+}
+
 static ConVar hl2sb_physicscollide_debug(
 	"hl2sb_physicscollide_debug", "0", FCVAR_ARCHIVE,
 	"Log every ENT:PhysicsCollide dispatch (entity hit, speed, contact point)" );
@@ -1336,6 +1471,86 @@ void CBaseScripted::UseHandler( CBaseEntity *pActivator, CBaseEntity *pCaller, U
 	luasrc_pcall( L, 5, 0, 0 );
 	lua_pop( L, 1 );						// the entity table
 #endif
+}
+
+static void OPGM_PushCollisionData( lua_State *L, int index, const gamevcollisionevent_t *pEvent,
+	CBaseEntity *pHitEntity, const Vector &vecHitPos, const Vector &vecHitNormal, const Vector &vecHitSpeed )
+{
+	const int nOther = 1 - index;
+	lua_createtable( L, 0, 17 );
+
+	lua_pushstring( L, "HitEntity" );
+	lua_pushentity( L, pHitEntity );
+	lua_settable( L, -3 );
+
+	lua_pushstring( L, "HitPos" );
+	lua_pushvector( L, vecHitPos );
+	lua_settable( L, -3 );
+
+	lua_pushstring( L, "HitNormal" );
+	lua_pushvector( L, vecHitNormal );
+	lua_settable( L, -3 );
+
+	lua_pushstring( L, "Speed" );
+	lua_pushnumber( L, pEvent->collisionSpeed );
+	lua_settable( L, -3 );
+
+	lua_pushstring( L, "DeltaTime" );
+	lua_pushnumber( L, pEvent->deltaCollisionTime );
+	lua_settable( L, -3 );
+
+	lua_pushstring( L, "OurOldVelocity" );
+	lua_pushvector( L, pEvent->preVelocity[ index ] );
+	lua_settable( L, -3 );
+
+	lua_pushstring( L, "TheirOldVelocity" );
+	lua_pushvector( L, pEvent->preVelocity[ nOther ] );
+	lua_settable( L, -3 );
+
+	// Use the event snapshots. The other body's callback can already
+	// have changed either object's live velocity.
+	lua_pushvector( L, pEvent->postVelocity[ index ] ); lua_setfield( L, -2, "OurNewVelocity" );
+	lua_pushvector( L, pEvent->postVelocity[ nOther ] ); lua_setfield( L, -2, "TheirNewVelocity" );
+	lua_pushvector( L, pEvent->preAngularVelocity[ index ] ); lua_setfield( L, -2, "OurOldAngularVelocity" );
+	lua_pushvector( L, pEvent->preAngularVelocity[ nOther ] ); lua_setfield( L, -2, "TheirOldAngularVelocity" );
+	lua_pushinteger( L, pEvent->surfaceProps[ index ] ); lua_setfield( L, -2, "OurSurfaceProps" );
+	lua_pushinteger( L, pEvent->surfaceProps[ nOther ] ); lua_setfield( L, -2, "TheirSurfaceProps" );
+	lua_pushvector( L, vecHitSpeed ); lua_setfield( L, -2, "HitSpeed" );
+
+	lua_pushstring( L, "PhysObject" );
+	lua_pushphysicsobject( L, pEvent->pObjects[ index ] );
+	lua_settable( L, -3 );
+
+	lua_pushphysicsobject( L, pEvent->pObjects[ nOther ] );
+	lua_pushvalue( L, -1 );
+	lua_setfield( L, -3, "HitObject" );
+	lua_setfield( L, -2, "HitPhysicsObject" ); // Existing project alias.
+}
+
+void OPGM_DispatchPhysicsCollisionCallbacks( CBaseEntity *entity, int index, const gamevcollisionevent_t *event )
+{
+	extern bool OPGM_HasPhysicsCollisionCallbacks( CBaseEntity *entity );
+	extern void OPGM_RunPhysicsCollisionCallbacks( CBaseEntity *entity, int dataIndex );
+	if ( !L || !entity || entity->IsMarkedForDeletion() || !event || index < 0 || index > 1 ||
+		 !ThreadInMainThread() || !lua_checkstack( L, 16 ) || !OPGM_HasPhysicsCollisionCallbacks( entity ) )
+		return;
+
+	Vector hitPos = vec3_origin, hitNormal = vec3_origin, hitSpeed = vec3_origin;
+	if ( event->pInternalData )
+	{
+		event->pInternalData->GetContactPoint( hitPos );
+		event->pInternalData->GetSurfaceNormal( hitNormal );
+		event->pInternalData->GetContactSpeed( hitSpeed );
+	}
+	CBaseEntity *hit = event->pEntities[1 - index];
+	const int top = lua_gettop( L );
+	OPGM_PushCollisionData( L, index, event, hit ? hit : GetWorldEntity(), hitPos, hitNormal, hitSpeed );
+
+	const bool wasInPhysicsCollide = s_bInLuaPhysicsCollide;
+	s_bInLuaPhysicsCollide = true;
+	OPGM_RunPhysicsCollisionCallbacks( entity, top + 1 );
+	s_bInLuaPhysicsCollide = wasInPhysicsCollide;
+	lua_settop( L, top );
 }
 
 void CBaseScripted::VPhysicsCollision( int index, gamevcollisionevent_t *pEvent )
@@ -1399,10 +1614,12 @@ void CBaseScripted::VPhysicsCollision( int index, gamevcollisionevent_t *pEvent 
 
 	Vector vecHitPos = vec3_origin;
 	Vector vecHitNormal = vec3_origin;
+	Vector vecHitSpeed = vec3_origin;
 	if ( pEvent->pInternalData != NULL )
 	{
 		pEvent->pInternalData->GetContactPoint( vecHitPos );
 		pEvent->pInternalData->GetSurfaceNormal( vecHitNormal );
+		pEvent->pInternalData->GetContactSpeed( vecHitSpeed );
 		// HL2SB: push the RAW vphysics normal -- it IS GMod's convention.  For a
 		// C4 landing on the floor it points INTO the surface ((0,0,-1)), and the
 		// addons are written against that: stock VectorAngles maps (0,0,-1) to
@@ -1430,57 +1647,13 @@ void CBaseScripted::VPhysicsCollision( int index, gamevcollisionevent_t *pEvent 
 			pEvent->pObjects[ index ] ? "ok" : "NULL" );
 	}
 
+	const bool bWasInPhysicsCollide = s_bInLuaPhysicsCollide;
 	BEGIN_LUA_CALL_ENTITY_METHOD( "PhysicsCollide" );
-		{
-			lua_newtable( L );
-
-			lua_pushstring( L, "HitEntity" );
-			lua_pushentity( L, pHitEntity );
-			lua_settable( L, -3 );
-
-			lua_pushstring( L, "HitPos" );
-			lua_pushvector( L, vecHitPos );
-			lua_settable( L, -3 );
-
-			lua_pushstring( L, "HitNormal" );
-			lua_pushvector( L, vecHitNormal );
-			lua_settable( L, -3 );
-
-			lua_pushstring( L, "Speed" );
-			lua_pushnumber( L, pEvent->collisionSpeed );
-			lua_settable( L, -3 );
-
-			lua_pushstring( L, "DeltaTime" );
-			lua_pushnumber( L, pEvent->deltaCollisionTime );
-			lua_settable( L, -3 );
-
-			lua_pushstring( L, "OurOldVelocity" );
-			lua_pushvector( L, pEvent->preVelocity[ index ] );
-			lua_settable( L, -3 );
-
-			lua_pushstring( L, "TheirOldVelocity" );
-			lua_pushvector( L, pEvent->preVelocity[ nOther ] );
-			lua_settable( L, -3 );
-
-			// HL2SB GMod compat (2026-09-24): CollisionData.HitSpeed -- "the speed
-			// at which the impact happened" (wiki Structures/CollisionData).  GMod
-			// hands the script the RELATIVE velocity of the two bodies; a thrown
-			// grenade addon gates its detonation on HitSpeed:LengthSqr(), so with
-			// the field missing the whole PhysicsCollide body never ran.
-			lua_pushstring( L, "HitSpeed" );
-			lua_pushvector( L, pEvent->preVelocity[ index ] - pEvent->preVelocity[ nOther ] );
-			lua_settable( L, -3 );
-
-			lua_pushstring( L, "PhysObject" );
-			lua_pushphysicsobject( L, pEvent->pObjects[ index ] );
-			lua_settable( L, -3 );
-
-			lua_pushstring( L, "HitPhysicsObject" );
-			lua_pushphysicsobject( L, pEvent->pObjects[ nOther ] );
-			lua_settable( L, -3 );
-		}
+		OPGM_PushCollisionData( L, index, pEvent, pHitEntity, vecHitPos, vecHitNormal, vecHitSpeed );
 		lua_pushphysicsobject( L, pEvent->pObjects[ index ] );
+		s_bInLuaPhysicsCollide = true;
 	END_LUA_CALL_ENTITY_METHOD( 2, 0 );
+	s_bInLuaPhysicsCollide = bWasInPhysicsCollide;
 #endif
 }
 
@@ -1593,6 +1766,9 @@ void CBaseScripted::UpdateOnRemove( void )
 	END_LUA_CALL_ENTITY_METHOD( 1, 0 );
 #endif
 
+#ifndef CLIENT_DLL
+	m_BoneFollowerManager.DestroyBoneFollowers();
+#endif
 	BaseClass::UpdateOnRemove();
 }
 
