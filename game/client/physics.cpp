@@ -27,6 +27,10 @@
 #include "client_thinklist.h"
 #include "lua/lua_effects.h"
 extern bool HL2SB_CustomCollisionAllows( C_BaseEntity *, C_BaseEntity * );
+extern bool OPGM_PhysicsIsPaused();
+extern bool OPGM_HandleCrazyPhysics( C_BaseEntity *, IPhysicsObject * );
+extern float OPGM_PhysicsGetTimeScale();
+extern void OPGM_PhysicsSetLastSimulationTime( double elapsed );
 #endif
 // memdbgon must be the last include file in a .cpp file!!!
 #include "tier0/memdbgon.h"
@@ -405,6 +409,9 @@ void CPhysicsSystem::Shutdown()
 // Level init, shutdown
 void CPhysicsSystem::LevelInitPreEntity( void )
 {
+#ifdef LUA_SDK
+	OPGM_PhysicsSetLastSimulationTime( 0.0 );
+#endif
 	m_impactSounds.RemoveAll();
 	PrecachePhysicsSounds();
 }
@@ -459,6 +466,14 @@ void CPhysicsSystem::PhysicsSimulate()
 {
 	VPROF_BUDGET( "CPhysicsSystem::PhysicsSimulate", VPROF_BUDGETGROUP_PHYSICS );
 	float frametime = gpGlobals->frametime;
+#ifdef LUA_SDK
+	if ( OPGM_PhysicsIsPaused() )
+		return;
+	const double simulationStart = Plat_FloatTime();
+#endif
+#ifdef LUA_SDK
+	frametime *= OPGM_PhysicsGetTimeScale();
+#endif
 
 	if ( physenv )
 	{
@@ -484,21 +499,8 @@ void CPhysicsSystem::PhysicsSimulate()
 				if ( pEntity )
 				{
 #ifdef LUA_SDK
-					if ( pEntity->entindex() == -1 && pEntity->GetClientHandle().IsValid() &&
-						 pEntity->GetMoveType() == MOVETYPE_VPHYSICS )
-					{
-						Vector origin;
-						pObject->GetPosition( &origin, NULL );
-						if ( !IsEntityPositionReasonable( origin ) )
-						{
-							// Stop escaped debris and release its entity after simulation.
-							pObject->SetVelocityInstantaneous( &vec3_origin, &vec3_origin );
-							pObject->EnableCollisions( false );
-							pObject->EnableMotion( false );
-							ClientThinkList()->AddToDeleteList( pEntity->GetClientHandle() );
-							continue;
-						}
-					}
+					if ( OPGM_HandleCrazyPhysics( pEntity, pObject ) )
+						continue;
 #endif
 					if ( pEntity->CollisionProp()->DoesVPhysicsInvalidateSurroundingBox() )
 					{
@@ -509,6 +511,9 @@ void CPhysicsSystem::PhysicsSimulate()
 			}
 		}
 		
+#ifdef LUA_SDK
+		OPGM_PhysicsSetLastSimulationTime( Plat_FloatTime() - simulationStart );
+#endif
 		g_Collisions.BufferTouchEvents( false );
 		g_Collisions.FrameUpdate();
 	}
@@ -1096,7 +1101,11 @@ void PhysCleanupFrictionSounds( CBaseEntity *pEntity )
 
 float PhysGetNextSimTime()
 {
-	return physenv->GetSimulationTime() + gpGlobals->frametime * cl_phys_timescale.GetFloat();
+	float frametime = gpGlobals->frametime;
+#ifdef LUA_SDK
+	frametime *= OPGM_PhysicsGetTimeScale();
+#endif
+	return physenv->GetSimulationTime() + frametime * cl_phys_timescale.GetFloat();
 }
 
 float PhysGetSyncCreateTime()

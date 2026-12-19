@@ -53,6 +53,11 @@ extern "C" __declspec( dllimport ) unsigned short __stdcall
 #endif
 #include "luamanager.h"
 #include "luamanager_internal.h"
+#ifndef CLIENT_DLL
+#include "lbaseplayer_shared.h"
+#endif
+#include "engine/opgm_lifecycle_hooks.h"
+#include "tier1/bitbuf.h"
 #include "hl2sb_lua_errors.h"
 #include "../../../lua/luajit/src/hl2sb/hl2sb_lua_error_report.h"
 #include "mountaddons.h"
@@ -602,6 +607,7 @@ static int luasrc_DeriveGamemode( lua_State *state ) {
 
 void HL2SB_OpenLuaHTTP( lua_State *state );
 void HL2SB_CancelLuaHTTP( lua_State *state );
+void OPGM_CancelLuaFileReads( lua_State *state );
 
 static const luaL_Reg base_funcs[] = {
   {"print", luasrc_print},
@@ -627,10 +633,9 @@ static void base_open (lua_State *L) {
   luaL_register(L, "_G", base_funcs);
   lua_pop(L, 1);
 
-  // Retain the legacy APIs that LuaJIT's standard libraries omit.
+  // Retain table.setn for scripts that still call it.
   luasrc_dostring( L,
-    "table.setn = table.setn or function( t, n ) return t end\n"
-    "string.gfind = string.gfind or string.gmatch\n" );
+    "table.setn = table.setn or function( t, n ) return t end\n" );
 
   /* set global _E */
   lua_newtable(L);
@@ -910,6 +915,8 @@ void luasrc_init_gameui (void) {
   // editor. ITexture installs the constructors and extends the material metatable.
   luaopen_IMaterial(LGameUI);
   luaopen_ITexture(LGameUI);
+  luaopen_Label(LGameUI);
+  luaopen_TextEntry(LGameUI);
   luaopen_vgui(LGameUI);
 
   /*
@@ -958,6 +965,8 @@ void luasrc_init_gameui (void) {
   // that is what its "LuaMenu" path ID is for.
   luaopen_Files(LGameUI);
   luaopen_Sql(LGameUI);
+  LUALIB_API int luaopen_OPGMMenuUtil( lua_State *L );
+  luaopen_OPGMMenuUtil( LGameUI );
 
   // HL2SB: platform facts for the menu realm (system.IsAndroid() picks the
   // touch layout in the Addons dialog, the same switch the derma skin's
@@ -971,13 +980,6 @@ void luasrc_init_gameui (void) {
   // so before this, contentsubgames.lua's own `if ( not file ) then return end`
   // guard fired and the Content dialog came up empty with nothing in the log.
   luasrc_install_gmod_lib_aliases(LGameUI);
-
-  // The scripted control factories, normally opened by lsrcinit for the in-game
-  // state (see the .vpc entries for scripted_controls/*).
-  luaopen_vgui_Panel(LGameUI);  luaopen_vgui_Frame(LGameUI);
-  luaopen_vgui_Button(LGameUI);
-  luaopen_Label(LGameUI);
-  luaopen_TextEntry(LGameUI);
 
   // HL2SB: the main-menu Addons dialog talks straight to the mount layer
   // (mountaddons.cpp) instead of going through a console command -- it needs
@@ -1695,15 +1697,6 @@ void luasrc_shutdown (void) {
 
   s_bInShutdown = true;
 
-#ifdef CLIENT_DLL
-  HL2SB_ClearWorkshopRequests( L );
-#endif
-
-  // Reference behavior: GMod raises GM:ShutDown() while the realm is still
-  // marked initialized and all registries are live, then clears the flag.
-  BEGIN_LUA_CALL_HOOK( "ShutDown" );
-  END_LUA_CALL_HOOK( 0, 0 );
-
   g_bLuaInitialized = false;
   s_bInShutdown = false;
 
@@ -1765,11 +1758,13 @@ void luasrc_shutdown (void) {
   // LevelShutdown and ShutDown hooks may queue new async sound loads.
   // Drain their registry references while the old VM is still live.
   HL2SB_AudioLevelShutdown();
+  HL2SB_ClearWorkshopRequests( L );
   HL2SB_WorkshopCancelPreviewDownloads( L );
   extern void HL2SB_ShutdownBoneCallbacks();
   HL2SB_ShutdownBoneCallbacks();
 #endif
   HL2SB_CancelLuaHTTP( L );
+  OPGM_CancelLuaFileReads( L );
   lua_close(L);
   ResetLuaAmmoTypes();
 
@@ -2205,6 +2200,110 @@ static void HL2SB_PushErrorStackLua( lua_State *L, const char *pszTraceback )
 	} );
 }
 
+// Limit diagnostic reports per connection. No data from a report identifies its sender.
+struct OPGMClientErrorBudget
+{
+	int nUserID;
+	int nCount;
+	double flStart;
+};
+
+static bool OPGM_ConsumeClientErrorBudget( OPGMClientErrorBudget &budget, int nUserID )
+{
+	const double flNow = Plat_FloatTime();
+	if ( budget.nUserID != nUserID || flNow - budget.flStart >= 1.0 )
+	{
+		budget.nUserID = nUserID;
+		budget.nCount = 0;
+		budget.flStart = flNow;
+	}
+
+	if ( budget.nCount >= 5 )
+		return false;
+	++budget.nCount;
+	return true;
+}
+
+#ifdef CLIENT_DLL
+static ConVar opgm_report_client_lua_errors( "opgm_report_client_lua_errors", "0", FCVAR_ARCHIVE,
+	"Allow native client Lua error details to be shared with the current multiplayer server." );
+
+static void OPGM_SendClientLuaError( const char *pszError, const char *pszTraceback )
+{
+	if ( !opgm_report_client_lua_errors.GetBool() || !engine->IsInGame() ||
+	     engine->IsPlayingDemo() || gpGlobals->maxClients <= 1 )
+		return;
+
+	static OPGMClientErrorBudget budget = {};
+	if ( !OPGM_ConsumeClientErrorBudget( budget, 0 ) )
+		return;
+
+	const char *pszStack = Q_stristr( pszTraceback, "\nstack traceback:" );
+	if ( !pszStack )
+		pszStack = "";
+
+	char szReport[OPGM_CLIENT_LUA_ERROR_BYTES];
+	Q_snprintf( szReport, sizeof( szReport ), "%s%s", pszError, pszStack );
+
+	alignas( 4 ) unsigned char payload[OPGM_CLIENT_LUA_ERROR_BYTES + 4];
+	bf_write writer( payload, sizeof( payload ) );
+	writer.WriteByte( OPGM_CLIENT_LUA_ERROR_MESSAGE );
+	writer.WriteString( szReport );
+	if ( !writer.IsOverflowed() )
+		engine->SendLuaNetMessage( payload, writer.GetNumBitsWritten(), true );
+}
+#else
+void OPGM_DispatchClientLuaError( edict_t *pSender, const char *pszReport )
+{
+	if ( !g_bLuaInitialized || !L || !pSender || pSender->IsFree() || !pszReport || !*pszReport )
+		return;
+
+	const int nSlot = ENTINDEX( pSender );
+	if ( nSlot < 1 || nSlot > gpGlobals->maxClients )
+		return;
+	CBasePlayer *pPlayer = UTIL_PlayerByIndex( nSlot );
+	if ( !pPlayer || pPlayer->edict() != pSender )
+		return;
+
+	static CUtlVector<OPGMClientErrorBudget> budgets;
+	while ( budgets.Count() < gpGlobals->maxClients )
+	{
+		OPGMClientErrorBudget empty = {};
+		budgets.AddToTail( empty );
+	}
+	if ( !OPGM_ConsumeClientErrorBudget( budgets[nSlot - 1], pPlayer->GetUserID() ) )
+		return;
+
+	const char *pszStack = Q_stristr( pszReport, "\nstack traceback:" );
+	const size_t nMessageBytes = pszStack ? static_cast<size_t>( pszStack - pszReport ) : Q_strlen( pszReport );
+	// A peer's paths are diagnostic text. Only extract a displayed folder name.
+	char szAddon[MAX_PATH] = {};
+	const auto extractAddon = [&]( const char *pszFile )
+	{
+		if ( szAddon[0] )
+			return;
+		if ( *pszFile == '@' )
+			++pszFile;
+		if ( Q_strnicmp( pszFile, "addons/", 7 ) && Q_strnicmp( pszFile, "addons\\", 7 ) )
+			return;
+
+		const char *pszName = pszFile + 7;
+		const size_t nLength = strcspn( pszName, "/\\\r\n\t" );
+		if ( nLength > 0 && nLength < sizeof( szAddon ) && ( pszName[nLength] == '/' || pszName[nLength] == '\\' ) )
+			V_strncpy( szAddon, pszName, nLength + 1 );
+	};
+	extractAddon( pszReport );
+	ForEachLuaErrorFrame( pszStack, [&]( int, const char *pszFile, int, const char * ) { extractAddon( pszFile ); } );
+
+	BEGIN_LUA_CALL_HOOK( "OnClientLuaError" );
+		lua_pushlstring( L, pszReport, nMessageBytes );
+		lua_pushplayer( L, pPlayer );
+		HL2SB_PushErrorStackLua( L, pszStack );
+		lua_pushstring( L, szAddon[0] ? szAddon : "ERROR" );
+	END_LUA_CALL_HOOK( 4, 0 );
+}
+#endif
+
 // Declared here so the registrar below can publish it; defined next to the
 // other Lua entry points further down.
 static int HL2SB_LuaRunString( lua_State *L );
@@ -2307,6 +2406,7 @@ void HL2SB_DispatchLuaErrorHooks( lua_State *L, const char *pszError, const char
 		g_bReportingLuaError = false;
 		return;
 	}
+	OPGM_SendClientLuaError( pszError, szTraceback );
 #endif
 
 	const char *pszRealm = HL2SB_ErrorRealmName( HL2SB_GetErrorRealm( L ) );
@@ -5007,6 +5107,26 @@ bool HL2SB_PushNativeGamemodeHook( lua_State *state, const char *name )
   return true;
 }
 
+// Addons register team and animation data before the gamemode initializes.
+void OPGM_InitializeGamemode( bool dispatchLoadHooks )
+{
+  if ( dispatchLoadHooks )
+  {
+    BEGIN_LUA_CALL_HOOK( "CreateTeams" );
+    END_LUA_CALL_HOOK( 0, 0 );
+    BEGIN_LUA_CALL_HOOK( "PreGamemodeLoaded" );
+    END_LUA_CALL_HOOK( 0, 0 );
+    BEGIN_LUA_CALL_HOOK( "OnGamemodeLoaded" );
+    END_LUA_CALL_HOOK( 0, 0 );
+    BEGIN_LUA_CALL_HOOK( "PostGamemodeLoaded" );
+    END_LUA_CALL_HOOK( 0, 0 );
+  }
+
+  BEGIN_LUA_CALL_HOOK( "Initialize" );
+  END_LUA_CALL_HOOK( 0, 0 );
+  luasrc_ApplyAmmoTypes( GetAmmoDef() );
+}
+
 bool luasrc_SetGamemode (const char *gamemode) {
   lua_getglobal(L, "gamemode");
   if (lua_istable(L, -1)) {
@@ -5060,22 +5180,6 @@ bool luasrc_SetGamemode (const char *gamemode) {
 	    luasrc_LoadEntities( canonicalPath );
 	    luasrc_LoadEffects( canonicalPath );
 	  }
-
-	  // HL2SB: the baseclass registry is built at the END of the loader sequence
-	  // (after weapons/entities/effects), exactly like the reference -- its own
-	  // OnLoaded() comment says "once all the scripts are loaded we can set up
-	  // the baseclass ... because load order could cause some entities to load
-	  // before their bases".  Calling it here would see the classes that
-	  // lua/autorun registered but not yet the lua/entities ones, which reported
-	  // stock classes such as widget_bonemanip_* as deriving from a missing base.
-
-	  BEGIN_LUA_CALL_HOOK("Initialize");
-	  END_LUA_CALL_HOOK(0,0);
-
-	  // HL2SB: the gamemode Lua has now registered its ammo types
-	  // (gamemodes/<name>/gamemode/ammo.lua, pulled in by shared.lua),
-	  // so push them into the engine every map load.
-	  luasrc_ApplyAmmoTypes( GetAmmoDef() );
 
 	  return true;
 	}

@@ -240,28 +240,19 @@ static int CBaseAnimating_SetBodygroup (lua_State *L) {
 }
 
 static int CBaseAnimating_GetBonePosition (lua_State *L) {
-  // HL2SB (2026-10-16) GMod compat: tolerant self, like the predicate pair
-  // below.  GMod win64 server.dll 0x18018DF90 pushes nothing (falls through to
-  // `return 0`) for a non-animating self and for a bone index outside the
-  // model; the strict luaL_checkanimating here raised "CBaseAnimating
-  // expected, got NULL entity" for worldspawn, which the bone-manipulation
-  // widget reaches through the Entity metatable chain
-  // (lua/includes/extensions/gmod_globals.lua installs it).  The engine
-  // function itself leaves the out-vectors uninitialized on a bad bone, so the
-  // range check also keeps that garbage from being pushed.
-  CBaseAnimating *pEntity = lua_toanimating(L, 1);
-  if ( pEntity == NULL )
+  CBaseEntity *pEntity = luaL_checkentity( L, 1 );
+  CBaseAnimating *pAnimating = pEntity ? pEntity->GetBaseAnimating() : NULL;
+  if ( !pAnimating || pAnimating->IsMarkedForDeletion() )
     return 0;
 
-  const int iBone = luaL_checkinteger(L, 2);
-
-  CStudioHdr *pHdr = pEntity->GetModelPtr();
-  if ( pHdr == NULL || iBone < 0 || iBone >= pHdr->numbones() )
+  const double flBone = luaL_checknumber( L, 2 );
+  const CStudioHdr *pHdr = pAnimating->GetModelPtr();
+  if ( !pHdr || !( flBone > -1.0 && flBone < pHdr->numbones() ) )
     return 0;
 
-  Vector origin;
-  QAngle angles;
-  pEntity->GetBonePosition(iBone, origin, angles);
+  Vector origin( vec3_origin );
+  QAngle angles( vec3_angle );
+  pAnimating->GetBonePosition( static_cast<int>( flBone ), origin, angles );
   lua_pushvector(L, origin);
   lua_pushangle(L, angles);
   return 2;
@@ -502,17 +493,23 @@ static int CBaseAnimating_GetSequence (lua_State *L) {
 }
 
 static int CBaseAnimating_GetSequenceActivity (lua_State *L) {
-  lua_pushinteger(L, luaL_checkanimating(L, 1)->GetSequenceActivity(luaL_checkinteger(L, 2)));
+  CBaseEntity *pEntity = luaL_checkentity(L, 1);
+  CBaseAnimating *pAnimating = pEntity->GetBaseAnimating();
+  lua_pushinteger(L, pAnimating && !pEntity->IsMarkedForDeletion() ? pAnimating->GetSequenceActivity(luaL_checkinteger(L, 2)) : ACT_INVALID);
   return 1;
 }
 
 static int CBaseAnimating_GetSequenceActivityName (lua_State *L) {
-  lua_pushstring(L, luaL_checkanimating(L, 1)->GetSequenceActivityName(luaL_checkinteger(L, 2)));
+  CBaseEntity *pEntity = luaL_checkentity(L, 1);
+  CBaseAnimating *pAnimating = pEntity->GetBaseAnimating();
+  lua_pushstring(L, pAnimating && !pEntity->IsMarkedForDeletion() ? pAnimating->GetSequenceActivityName(luaL_checkinteger(L, 2)) : "");
   return 1;
 }
 
 static int CBaseAnimating_GetSequenceGroundSpeed (lua_State *L) {
-  lua_pushnumber(L, luaL_checkanimating(L, 1)->GetSequenceGroundSpeed(luaL_checkinteger(L, 2)));
+  CBaseEntity *pEntity = luaL_checkentity(L, 1);
+  CBaseAnimating *pAnimating = pEntity->GetBaseAnimating();
+  lua_pushnumber(L, pAnimating && !pEntity->IsMarkedForDeletion() ? pAnimating->GetSequenceGroundSpeed(luaL_checkinteger(L, 2)) : 0);
   return 1;
 }
 
@@ -672,11 +669,6 @@ static int CBaseAnimating_SequenceDuration (lua_State *L) {
 
 static int CBaseAnimating_SequenceLoops (lua_State *L) {
   lua_pushboolean(L, luaL_checkanimating(L, 1)->SequenceLoops());
-  return 1;
-}
-
-static int CBaseAnimating_SetBoneController (lua_State *L) {
-  lua_pushnumber(L, luaL_checkanimating(L, 1)->SetBoneController(luaL_checkinteger(L, 2), luaL_checknumber(L, 3)));
   return 1;
 }
 
@@ -862,75 +854,51 @@ static int CBaseAnimating_FrameAdvance (lua_State *L) {
   return 0;
 }
 
-// HL2SB GMod compat: Entity:BecomeRagdoll( dmginfo, forceVector ).
-//
-// GMod's base_nextbot ends ENT:OnKilled() with `self:BecomeRagdoll( dmginfo )`
-// (gamemodes/base/entities/entities/base_nextbot/sv_nextbot.lua:162), and a
-// nextbot addon does the same, so the call has to exist on the SERVER.  In this
-// fork only BecomeRagdollOnClient() was bound (and that is a client method);
-// what a server entity has is
-//
-//     CBaseCombatCharacter::BecomeRagdoll( const CTakeDamageInfo &info, const Vector &forceVector )
-//     (game/server/basecombatcharacter.h:302)
-//
-// which NextBotCombatCharacter overrides to add the ragdoll-magnet force
-// (NextBot.cpp:444).  Hence the dynamic_cast: every nextbot is a combat
-// character, an entity that is not one simply has nothing to ragdoll.
-static int CBaseAnimating_BecomeRagdoll (lua_State *L) {
-  CBaseAnimating *pEntity = luaL_checkanimating(L, 1);
-  CBaseCombatCharacter *pCharacter = dynamic_cast< CBaseCombatCharacter * >( pEntity );
+extern CBaseEntity *OPGM_CreateServerRagdollForConversion( CBaseAnimating *pAnimating, int forceBone, const CTakeDamageInfo &info, int collisionGroup, bool bUseLRURetirement );
 
+int OPGM_LuaNPCBecomeRagdoll (lua_State *L) {
+  CBaseCombatCharacter *pCharacter = luaL_checkanimating(L, 1)->MyCombatCharacterPointer();
+  if ( pCharacter == NULL || !pCharacter->IsNPC() )
+    return luaL_argerror(L, 1, "NPC expected");
+
+  const CTakeDamageInfo &info = luaL_checkdamageinfo(L, 2);
+  const Vector vecForce = pCharacter->CalcDamageForceVector( info );
+  EHANDLE hRagdoll;
+  pCharacter->BecomeRagdoll( info, vecForce, &hRagdoll );
+  lua_pushentity( L, hRagdoll.Get() );
+  return 1;
+}
+
+int OPGM_LuaAnimatingBecomeRagdoll (lua_State *L) {
+  CBaseCombatCharacter *pCharacter = luaL_checkanimating(L, 1)->MyCombatCharacterPointer();
   if ( pCharacter == NULL )
     return 0;
+  if ( pCharacter->IsNPC() )
+    return OPGM_LuaNPCBecomeRagdoll(L);
 
   CTakeDamageInfo info;
-
-  if ( lua_gettop(L) >= 2 && !lua_isnil(L, 2) )
+  if ( !lua_isnoneornil(L, 2) )
     info = luaL_checkdamageinfo(L, 2);
 
-  Vector forceVector = ( lua_gettop(L) >= 3 ) ? luaL_checkvector(L, 3 ) : vec3_origin;
+  const Vector vecForce = lua_isnoneornil(L, 3) ? pCharacter->CalcDamageForceVector( info ) : luaL_checkvector(L, 3);
+  info.SetDamageForce( vecForce );
 
-  // GMod's ENTITY:BecomeRagdoll creates a SERVER-side ragdoll and removes the
-  // bot.  The engine default (CBaseCombatCharacter::BecomeRagdoll) falls
-  // through to BecomeRagdollOnClient() for anything that is not an HL2 NPC --
-  // that path relies on the networked death flag being acted on by the CLIENT
-  // entity, which C_NextBotCombatCharacter never does.  A killed Lua nextbot
-  // therefore left NO corpse: the bot was removed and it simply vanished
-  // (2026-09-20: SCP-096 shot with the admin gun).  Build the server ragdoll
-  // here directly, the way the NPC death path does.
-  CTakeDamageInfo info2 = info;
-  info2.SetDamageForce( forceVector );
-
-  CBaseEntity *pRagdoll = CreateServerRagdoll( pCharacter, 0, info2, COLLISION_GROUP_INTERACTIVE_DEBRIS, true );
-  if ( pRagdoll != NULL )
+  // Scripted NextBots rely on a server ragdoll because their client entity
+  // does not handle the ordinary replicated ragdoll transition.
+  const EHANDLE hCharacter = pCharacter;
+  EHANDLE hRagdoll = OPGM_CreateServerRagdollForConversion( pCharacter, 0, info, COLLISION_GROUP_INTERACTIVE_DEBRIS, true );
+  CBaseEntity *pRagdoll = hRagdoll.Get();
+  if ( hCharacter.Get() != NULL && pRagdoll != NULL && pRagdoll->VPhysicsGetObject() != NULL )
   {
-    // carry the death momentum over; the ragdoll spawns at rest.  A ragdoll
-    // from a custom model can be MOVETYPE_VPHYSICS with NO vphysics object
-    // (admin gun on a verify NPC, 2026-09-20): ApplyAbsVelocityImpulse
-    // dereferences VPhysicsGetObject() unguarded on that path, so only go
-    // through it when the physics object actually exists.
-    Vector vecImpulse = pCharacter->GetAbsVelocity();
-    IPhysicsObject *pRagdollPhys = pRagdoll->VPhysicsGetObject();
-    if ( pRagdollPhys != NULL )
-      pRagdollPhys->AddVelocity( &vecImpulse, NULL );
-    else
-      luasrc_LuaWarnMsgF( "[HL2SB] BecomeRagdoll: ragdoll for '%s' has no vphysics object, skipping momentum\n", pCharacter->GetClassname() );
+    const Vector vecVelocity = pCharacter->GetAbsVelocity();
+    pRagdoll->VPhysicsGetObject()->AddVelocity( &vecVelocity, NULL );
   }
 
-  // HL2SB GMod compat: the wiki's contract for NPC:BecomeRagdoll is
-  // "Become a ragdoll AND REMOVE THE ENTITY", and internally it "handles
-  // serverside/clientside ragdoll creation, momentum calculation, ...".
-  //
-  // The engine's CBaseAnimating::BecomeRagdoll() only does the first half: it
-  // creates the ragdoll and hides the entity (EF_NODRAW) but leaves it in the
-  // world.  A killed Lua nextbot therefore stayed behind as an INVISIBLE entity
-  // that could not be removed afterwards -- exactly the "several invisible SCP-096
-  // that cannot be undone" report.  Players are the exception: their entity
-  // survives death and respawns, so it is left alone.
-  if ( !pCharacter->IsPlayer() )
+  if ( hCharacter.Get() != NULL && !pCharacter->IsPlayer() )
     UTIL_Remove( pCharacter );
 
-  return 0;
+  lua_pushentity( L, hRagdoll.Get() );
+  return 1;
 }
 
 static int CBaseAnimating_TransferDissolveFrom (lua_State *L) {
@@ -1325,7 +1293,6 @@ static const luaL_Reg CBaseAnimatingmeta[] = {
   {"SelectWeightedSequence", CBaseAnimating_SelectWeightedSequence},
   {"SequenceDuration", CBaseAnimating_SequenceDuration},
   {"SequenceLoops", CBaseAnimating_SequenceLoops},
-  {"SetBoneController", CBaseAnimating_SetBoneController},
   {"SetCycle", CBaseAnimating_SetCycle},
   {"SetHitboxSet", CBaseAnimating_SetHitboxSet},
   {"SetHitboxSetByName", CBaseAnimating_SetHitboxSetByName},
@@ -1337,7 +1304,7 @@ static const luaL_Reg CBaseAnimatingmeta[] = {
   {"TranslateBoneToPhysBone", CBaseAnimating_TranslateBoneToPhysBone},
   {"StudioFrameAdvance", CBaseAnimating_StudioFrameAdvance},
   {"FrameAdvance", CBaseAnimating_FrameAdvance},
-  {"BecomeRagdoll", CBaseAnimating_BecomeRagdoll},
+  {"BecomeRagdoll", OPGM_LuaAnimatingBecomeRagdoll},
   {"TransferDissolveFrom", CBaseAnimating_TransferDissolveFrom},
   {"UseClientSideAnimation", CBaseAnimating_UseClientSideAnimation},
   {"VPhysicsUpdate", CBaseAnimating_VPhysicsUpdate},

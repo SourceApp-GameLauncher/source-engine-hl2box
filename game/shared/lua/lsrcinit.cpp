@@ -92,8 +92,6 @@ extern ConVar hl2sb_dev_msgs;
 #include "cliententitylist.h"			// SWEPCmd: entity index -> C_BaseEntity
 #endif
 
-// HL2SB (2026-10-02): game.GetAmmoName reads the shared ammo def.
-#include "ammodef.h"
 #include <string>
 #include <vector>
 #include <utility>
@@ -108,6 +106,7 @@ extern ConVar hl2sb_dev_msgs;
 extern CSteamAPIContext *steamapicontext;
 #endif
 
+void OPGM_InstallGameStateBindings( lua_State *L );
 void HL2SB_AddCustomDecal( const char *name, const char *const *materials, int count );
 
 struct HL2SB_GameDepot {
@@ -479,6 +478,36 @@ void HL2SB_RefreshGameContentPaths() {
     filesystem->MarkPathIDByRequestOnly( next[i].second.c_str(), true );
   }
   aliases.swap( next );
+}
+
+int OPGM_EngineGetGamemodes( lua_State *L ) {
+  lua_newtable( L );
+  int index = 1;
+  FileFindHandle_t handle = FILESYSTEM_INVALID_FIND_HANDLE;
+  const char *name = filesystem->FindFirstEx( "gamemodes/*", "GAME", &handle );
+  while ( name ) {
+    if ( name[0] != '.' && filesystem->FindIsDirectory( handle ) ) {
+      char path[MAX_PATH];
+      const int length = Q_snprintf( path, sizeof( path ), "gamemodes/%s/%s.txt", name, name );
+      if ( length >= 0 && length < (int)sizeof( path ) ) {
+        KeyValues *details = new KeyValues( name );
+        if ( details->LoadFromFile( filesystem, path, "GAME" ) ) {
+          lua_newtable( L );
+          lua_pushstring( L, name ); lua_setfield( L, -2, "name" );
+          lua_pushstring( L, details->GetString( "title", name ) ); lua_setfield( L, -2, "title" );
+          lua_pushstring( L, details->GetString( "maps", "" ) ); lua_setfield( L, -2, "maps" );
+          lua_pushboolean( L, details->GetInt( "menusystem", 0 ) != 0 ); lua_setfield( L, -2, "menusystem" );
+          lua_pushstring( L, "0" ); lua_setfield( L, -2, "workshopid" );
+          lua_rawseti( L, -2, index++ );
+        }
+        details->deleteThis();
+      }
+    }
+    name = filesystem->FindNext( handle );
+  }
+  if ( handle != FILESYSTEM_INVALID_FIND_HANDLE )
+    filesystem->FindClose( handle );
+  return 1;
 }
 
 int HL2SB_EngineGetGames( lua_State *L ) {
@@ -887,16 +916,6 @@ static int lua_game_GetIPAddress( lua_State *L )
   return 1;
 }
 
-static int lua_game_GetWorld( lua_State *state )
-{
-#ifdef CLIENT_DLL
-  lua_pushentity(state, cl_entitylist->GetEnt(0));
-#else
-  lua_pushentity(state, CBaseEntity::Instance(0));
-#endif
-  return 1;
-}
-
 static int lua_game_AddDecal( lua_State *state )
 {
   const char *name = luaL_checkstring( state, 1 );
@@ -978,44 +997,46 @@ LUALIB_API int (luaopen_NextBot_shared) (lua_State *L);
 // the engine string-table container; defined in game/server/gameinterface.cpp
 extern INetworkStringTableContainer *networkstringtable;
 
-static void HL2SB_ResourceQueueFile (INetworkStringTable *pTable, const char *pszPath)
-{
-	for ( int i = 0; i < pTable->GetNumStrings(); i++ )
-	{
-		if ( Q_stricmp( pTable->GetString( i ), pszPath ) == 0 )
-			return;
-	}
+static void OPGM_ResourceQueueCompanions( INetworkStringTable *pTable, const char *pszPath );
 
+static void OPGM_ResourceQueueFile( INetworkStringTable *pTable, const char *pszPath, bool includeCompanions = false )
+{
 	if ( !g_pFullFileSystem->FileExists( pszPath ) )
 	{
-		Warning( "resource.AddFile: file %s does not exist, not queued\n", pszPath );
+		Warning( "[resource.AddFile] File %s didn't exist!\n", pszPath );
 		return;
 	}
 
-	pTable->AddString( true, pszPath, -1 );
+	if ( includeCompanions )
+		OPGM_ResourceQueueCompanions( pTable, pszPath );
+
+	if ( !V_stristr( pszPath, ".sw.vtx" ) && !V_stristr( pszPath, ".xbox.vtx" ) &&
+		pTable->FindStringIndex( pszPath ) == INVALID_STRING_INDEX )
+		pTable->AddString( true, pszPath, -1 );
 }
 
-// A model download is useless without its compiled siblings -- a client that
-// only got the .mdl cannot load it.  Queue every standard studio-family
-// extension that exists next to it (the reference errors per missing file;
-// warning once here instead, some packs ship without .phy/.ani on purpose).
-static void HL2SB_ResourceQueueModelFamily (INetworkStringTable *pTable, const char *pszModelPath)
+static void OPGM_ResourceQueueCompanions( INetworkStringTable *pTable, const char *pszPath )
 {
-	static const char *const s_pSiblings[] = {
-		"vvd", "ani", "dx80.vtx", "dx90.vtx", "sw.vtx", "phy"
-	};
-
-	const char *pszDot = strrchr( pszModelPath, '.' );
-	if ( pszDot == NULL )
+	const char *extension = V_GetFileExtension( pszPath );
+	if ( !extension || ( Q_stricmp( extension, "mdl" ) && Q_stricmp( extension, "vmt" ) ) )
 		return;
 
-	char szPath[260];
-	for ( int i = 0; i < ARRAYSIZE( s_pSiblings ); i++ )
+	static const char *const modelCompanions[] = { "vvd", "ani", "dx80.vtx", "dx90.vtx", "phy" };
+	static const char *const materialCompanions[] = { "vtf" };
+	const bool model = !Q_stricmp( extension, "mdl" );
+	const char *const *companions = model ? modelCompanions : materialCompanions;
+	const int count = model ? ARRAYSIZE( modelCompanions ) : ARRAYSIZE( materialCompanions );
+	const int prefixLength = static_cast<int>( extension - pszPath );
+	char companionPath[260];
+	for ( int i = 0; i < count; i++ )
 	{
-		Q_snprintf( szPath, sizeof( szPath ), "%.*s.%s", (int)( pszDot - pszModelPath ), pszModelPath, s_pSiblings[ i ] );
-		HL2SB_ResourceQueueFile( pTable, szPath );
+		if ( prefixLength + strlen( companions[i] ) >= sizeof( companionPath ) )
+			continue;
+		Q_snprintf( companionPath, sizeof( companionPath ), "%.*s%s", prefixLength, pszPath, companions[i] );
+		OPGM_ResourceQueueFile( pTable, companionPath );
 	}
 }
+
 
 static int luasrc_resource_AddFile (lua_State *L)
 {
@@ -1032,14 +1053,7 @@ static int luasrc_resource_AddFile (lua_State *L)
 	Q_strncpy( szPath, pszPath, sizeof( szPath ) );
 	Q_FixSlashes( szPath );
 
-	HL2SB_ResourceQueueFile( pTable, szPath );
-
-	// the reference pulls in a model's compiled siblings with AddFile;
-	// AddSingleFile opts out of that expansion.
-	if ( V_stristr( szPath, ".mdl" ) != NULL )
-	{
-		HL2SB_ResourceQueueModelFamily( pTable, szPath );
-	}
+	OPGM_ResourceQueueFile( pTable, szPath, true );
 
 	return 0;
 }
@@ -1061,7 +1075,7 @@ static int luasrc_resource_AddSingleFile (lua_State *L)
 	Q_strncpy( szPath, pszPath, sizeof( szPath ) );
 	Q_FixSlashes( szPath );
 
-	HL2SB_ResourceQueueFile( pTable, szPath );
+	OPGM_ResourceQueueFile( pTable, szPath );
 	return 0;
 }
 
@@ -1291,12 +1305,12 @@ static const luaL_Reg luasrclibs[] = {
 #endif
   {LUA_QANGLELIBNAME, luaopen_QAngle},
   {LUA_RANDOMLIBNAME, luaopen_random},
+  {LUA_ITEXTUREMETANAME, luaopen_ITexture},
 #ifdef CLIENT_DLL
   // HL2SB: ported from Experiment: Source.  `Renders` carries GMod's render.*
   // (render.SetColorModulation, render.DrawSprite, render.PushRenderTarget, ...);
   // the Lua content aliases the global `render` onto it.  ITexture is the userdata
   // those bindings hand back, so its metatable is installed first.
-  {LUA_ITEXTUREMETANAME, luaopen_ITexture},
   {LUA_RENDERSLIBNAME, luaopen_render},
   // HL2SB: ported from Experiment: Source.  GMod's chat.* lives here.
   {LUA_CHATSLIBNAME, luaopen_Chats},
@@ -1400,7 +1414,7 @@ static const LuaMetatableAlias_t s_LuaMetatableAliases[] = {
   { "CMoveData",         "MoveData" },          // GMod spelling used by FindMetaTable
   // GMod's name for the user command metatable, confirmed by dumping its registry:
   // "CUserCmd", with MetaID 19 (TYPE_USERCMD).
-  { "CUserCmd",          "CUserCmd" },          // TODO(port): lusercmd
+  { "CUserCmd",          "CUserCmd" },
   { "MessageReader",     "MessageReader" },     // TODO(port): needs bf_read
   { "MessageWriter",     "MessageWriter" },     // TODO(port): needs bf_write
   { "Label",             "Label" },             // TODO(port): scripted_controls
@@ -1618,7 +1632,7 @@ static const LuaTypeInfo_t s_LuaTypeInfo[] = {
   { LUA_VECTORLIBNAME,          "Vector",          LUA_TYPE_VECTOR,     NULL },
   { LUA_QANGLELIBNAME,          "Angle",           LUA_TYPE_ANGLE,      NULL },
   { LUA_COLORLIBNAME,           "Color",           LUA_TYPE_COLOR,      NULL, /*bIsTableType*/ true },
-  { LUA_VMATRIXLIBNAME,         "VMatrix",         LUA_TYPE_MATRIX,     NULL },
+  { "VMatrix",                  "VMatrix",         LUA_TYPE_MATRIX,     NULL },
   { LUA_MATRIXLIBNAME,          "VMatrix",         LUA_TYPE_MATRIX,     NULL },
   { LUA_GAMETRACELIBNAME,       "Trace",           LUA_TYPE_USERDATA,   NULL },
   { LUA_KEYVALUESLIBNAME,       "KeyValues",       LUA_TYPE_USERDATA,   NULL },
@@ -1638,6 +1652,8 @@ static const LuaTypeInfo_t s_LuaTypeInfo[] = {
   // LUA_FILEHANDLEMETANAME is the *library* name, not the metatable name.
   { "FileHandle_t",             "File",            LUA_TYPE_FILE,       NULL },
   { LUA_MOVEHELPERLIBNAME,      "MoveHelper",      LUA_TYPE_MOVEDATA,   NULL },
+  { "MoveData",                 "CMoveData",       LUA_TYPE_MOVEDATA,   NULL },
+  { "CUserCmd",                 "CUserCmd",        LUA_TYPE_USERCMD,    NULL },
 
   // All vgui controls report "Panel" in GMod, with the class chain in
   // MetaBaseClass -- this is what derma's panels all rely on.
@@ -1973,56 +1989,6 @@ static int lua_game_IsDedicated (lua_State *L) {
 #else
   lua_pushboolean( L, engine->IsDedicatedServer() != 0 );
 #endif
-  return 1;
-}
-
-// HL2SB (2026-10-02) GMod compat: game.GetAmmoName( ammoID ) -> string|nil.
-// Wiki: "Returns the ammo name for given ammo type ID ... or nil if ammo type
-// ID is invalid."  Complements Player:GiveAmmo's numeric form, whose pickup
-// notification now resolves through the same ammo def.
-static int lua_game_GetAmmoName (lua_State *L) {
-  const int iAmmoType = luaL_checkint( L, 1 );
-  CAmmoDef *pAmmoDef = GetAmmoDef();
-  Ammo_t *pAmmo = ( pAmmoDef != NULL && iAmmoType >= 0 )
-    ? pAmmoDef->GetAmmoOfIndex( iAmmoType ) : NULL;
-  if ( pAmmo == NULL || pAmmo->pName == NULL || pAmmo->pName[ 0 ] == '\0' ) {
-    lua_pushnil( L );
-  } else {
-    lua_pushstring( L, pAmmo->pName );
-  }
-  return 1;
-}
-
-// HL2SB (2026-10-07): GMod's game.GetAmmoID( string ammoName ) -> number,
-// the inverse of GetAmmoName; hl1sweps' Equip() asks for
-// game.GetAmmoID( "hornet" ) to clamp the hornet gun's ammo pool.
-// Unknown names answer -1 (CAmmoDef::Index's own miss value).
-static int lua_game_GetAmmoID (lua_State *L) {
-  const char *pszName = luaL_checkstring( L, 1 );
-  CAmmoDef *pAmmoDef = GetAmmoDef();
-  lua_pushinteger( L, ( pAmmoDef != NULL && pszName != NULL && pszName[ 0 ] != '\0' )
-    ? pAmmoDef->Index( pszName ) : -1 );
-  return 1;
-}
-
-static int lua_game_GetAmmoMax (lua_State *L) {
-  const lua_Number value = lua_tonumber( L, 1 );
-  CAmmoDef *definition = GetAmmoDef();
-  int limit = 0;
-  if ( definition && value >= 1 && value < definition->m_nAmmoIndex ) {
-    Ammo_t *ammo = definition->GetAmmoOfIndex( (int)value );
-    if ( ammo ) {
-      if ( ammo->pMaxCarry != USE_CVAR ) {
-        limit = ammo->pMaxCarry;
-      } else if ( ammo->pMaxCarryCVar ) {
-        limit = (int)ammo->pMaxCarryCVar->GetFloat();
-      } else if ( ammo->pMaxCarryCVarName ) {
-        ConVarRef ref( ammo->pMaxCarryCVarName, true );
-        if ( ref.IsValid() ) limit = (int)ref.GetFloat();
-      }
-    }
-  }
-  lua_pushnumber( L, limit );
   return 1;
 }
 
@@ -3214,9 +3180,9 @@ static void __MsgFunc_HL2SB_AMMO( bf_read &read )
 // Owner-only weapon method message, retaining the entity serial number.
 static void __MsgFunc_SWEPCmd(bf_read &read) {
   const unsigned int encoded = (unsigned int)read.ReadLong();
-  char method[32], data[256];
-  read.ReadString(method,sizeof(method));
-  read.ReadString(data,sizeof(data));
+  char method[MAX_USER_MSG_DATA], data[MAX_USER_MSG_DATA];
+  if ( !read.ReadString( method, sizeof(method) ) || !read.ReadString( data, sizeof(data) ) )
+    return;
   if (read.IsOverflowed() || !L || !g_bLuaInitialized || !method[0] ||
       encoded == INVALID_NETWORKED_EHANDLE_VALUE) return;
   const int index = encoded & ((1 << MAX_EDICT_BITS) - 1);
@@ -4226,6 +4192,17 @@ static int HL2SB_KeyValuesToTablePreserveOrder(lua_State *L)
 extern int luasrc_UTIL_TableToJSON(lua_State *L);
 extern int luasrc_UTIL_JSONToTable(lua_State *L);
 
+static int OPGM_UtilTimerCycle(lua_State *L)
+{
+  static CCycleCount previous;
+  CCycleCount now, elapsed;
+  now.Sample();
+  CCycleCount::Sub(now, previous, elapsed);
+  lua_pushnumber(L, elapsed.GetMillisecondsF());
+  previous.Sample();
+  return 1;
+}
+
 void HL2SB_InstallMenuUtilBindings(lua_State *state)
 {
   lua_getglobal(state, "util");
@@ -4234,6 +4211,7 @@ void HL2SB_InstallMenuUtilBindings(lua_State *state)
     lua_pushcfunction(state, luasrc_UTIL_JSONToTable); lua_setfield(state, -2, "JSONToTable");
     lua_pushcfunction(state, HL2SB_UIKeyValuesToTable); lua_setfield(state, -2, "KeyValuesToTable");
     lua_pushcfunction(state, HL2SB_UITableToKeyValues); lua_setfield(state, -2, "TableToKeyValues");
+    lua_pushcfunction(state, OPGM_UtilTimerCycle); lua_setfield(state, -2, "TimerCycle");
   }
   lua_pop(state, 1);
 }
@@ -4247,16 +4225,32 @@ static int lua_ProtectedCall(lua_State *L)
   return 1;
 }
 
-static int HL2SB_TimerCycle(lua_State *L)
+#ifdef CLIENT_DLL
+extern void OPGM_PrefetchModelIcon(const char *model, int skin, const char *body, int width, int height, bool priority);
+
+// Spawnlist panels are created on first selection. Queue existing thumbnails
+// while the parsed list is available, without constructing any hidden panels.
+static void OPGM_QueueSpawnlistIcons(KeyValues *list)
 {
-  static CCycleCount previous;
-  CCycleCount now, elapsed;
-  now.Sample();
-  CCycleCount::Sub(now, previous, elapsed);
-  lua_pushnumber(L, elapsed.GetMillisecondsF());
-  previous.Sample();
-  return 1;
+  if (*list->GetString("needsapp")) return;
+  // Give small subcategories a head start before warming long scrolling lists.
+  int priorityCount = list->GetInt("parentid") ? 80 : 320;
+  KeyValues *contents = list->FindKey("contents");
+  if (!contents) return;
+  for (KeyValues *item = contents->GetFirstTrueSubKey(); item; item = item->GetNextTrueSubKey()) {
+    if (Q_stricmp(item->GetString("type"), "model")) continue;
+    const char *model = item->GetString("model");
+    if (!*model) continue;
+    const char *body = item->GetString("body");
+    while (*body == 'B') ++body;
+    char groups[10] = {};
+    if (Q_strlen(body) >= 9 && strspn(body + 9, "B") == Q_strlen(body + 9))
+      Q_strncpy(groups, body, sizeof(groups));
+    OPGM_PrefetchModelIcon(model, item->GetInt("skin"), groups,
+                          item->GetInt("wide", 64), item->GetInt("tall", 64), priorityCount-- > 0);
+  }
 }
+#endif
 
 static int HL2SB_UIPopulateSpawnlists(lua_State *L)
 {
@@ -4285,6 +4279,9 @@ static int HL2SB_UIPopulateSpawnlists(lua_State *L)
             filesystem->FindClose(handle);
             return lua_error(L);
           }
+#ifdef CLIENT_DLL
+          OPGM_QueueSpawnlistIcons(pKV);
+#endif
           ++loaded;
         }
         pKV->deleteThis();
@@ -4933,7 +4930,9 @@ LUALIB_API void luasrc_openlibs (lua_State *L) {
   lua_pushcfunction(L, HL2SB_UITableToKeyValues); lua_setfield(L, -2, "TableToKeyValues");
   lua_pushcfunction(L, HL2SB_UIKeyValuesToTable); lua_setfield(L, -2, "KeyValuesToTable");
   lua_pushcfunction(L, HL2SB_KeyValuesToTablePreserveOrder); lua_setfield(L, -2, "KeyValuesToTablePreserveOrder");
-  lua_pushcfunction(L, HL2SB_TimerCycle); lua_setfield(L, -2, "TimerCycle");
+#ifndef CLIENT_DLL
+  lua_pushcfunction(L, OPGM_UtilTimerCycle); lua_setfield(L, -2, "TimerCycle");
+#endif
   lua_pushcfunction(L, lua_ProtectedCall); lua_setglobal(L, "ProtectedCall");
   lua_pop(L, 1);
 
@@ -5164,14 +5163,11 @@ LUALIB_API void luasrc_openlibs (lua_State *L) {
     lua_pushcfunction( L, lua_game_AddParticles ); lua_setfield( L, -2, "AddParticles" );
     lua_pushcfunction( L, lua_game_AddDecal );     lua_setfield( L, -2, "AddDecal" );
     lua_pushcfunction( L, lua_game_GetMap );       lua_setfield( L, -2, "GetMap" );
-    lua_pushcfunction( L, lua_game_GetWorld );     lua_setfield( L, -2, "GetWorld" );
+    OPGM_InstallGameStateBindings( L );
     lua_pushcfunction( L, lua_game_GetIPAddress ); lua_setfield( L, -2, "GetIPAddress" );
     lua_pushcfunction( L, lua_game_SinglePlayer ); lua_setfield( L, -2, "SinglePlayer" );
     lua_pushcfunction( L, lua_game_MaxPlayers );   lua_setfield( L, -2, "MaxPlayers" );
     lua_pushcfunction( L, lua_game_IsDedicated );  lua_setfield( L, -2, "IsDedicated" );
-    lua_pushcfunction( L, lua_game_GetAmmoName );  lua_setfield( L, -2, "GetAmmoName" );
-    lua_pushcfunction( L, lua_game_GetAmmoID );    lua_setfield( L, -2, "GetAmmoID" );
-    lua_pushcfunction( L, lua_game_GetAmmoMax );   lua_setfield( L, -2, "GetAmmoMax" );
     lua_pushcfunction( L, lua_game_GetTimeScale ); lua_setfield( L, -2, "GetTimeScale" );
 #ifndef CLIENT_DLL
     lua_pushcfunction( L, lua_game_GetMapNext ); lua_setfield( L, -2, "GetMapNext" );

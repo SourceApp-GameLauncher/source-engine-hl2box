@@ -4,9 +4,14 @@
 #include "lbaseentity_shared.h"
 #include "basescripted.h"
 #include "mathlib/lvector.h"
+#include <limits.h>
 #ifdef CLIENT_DLL
+#include "c_rope.h"
+#include "collisionutils.h"
 #include "physpropclientside.h"
 extern C_PhysPropClientside *HL2SB_CreateClientPhysicsProp( const char *modelName );
+#else
+#include "lua/luanextbot.h"
 #endif
 
 // memdbgon must be the last include file in a .cpp file!!!
@@ -17,7 +22,10 @@ LUA_REGISTRATION_INIT( Entities );
 #ifdef CLIENT_DLL
 LUA_BINDING_BEGIN( Entities, CreateClientside, "library", "Creates an unspawned clientside scripted anim entity.", "client" )
 {
-    const char *name = luaL_checkstring( L, 1 );
+    const char *name = lua_tostring( L, 1 );
+    if ( !name )
+        return 0;
+
     const int top = lua_gettop( L );
     lua_getglobal( L, "scripted_ents" );
     bool isAnim = false;
@@ -61,21 +69,63 @@ LUA_BINDING_BEGIN( Entities, CreateClientProp, "library", "Creates a clientside 
     return 1;
 }
 LUA_BINDING_END( "Entity", "The created clientside prop." )
+
+static float OPGM_ClientRopeNumber( lua_State *L, const char *key, float fallback )
+{
+    lua_getfield( L, 5, key );
+    const float value = lua_isnumber( L, -1 ) ? static_cast<float>( lua_tonumber( L, -1 ) ) : fallback;
+    lua_pop( L, 1 );
+    return IsFinite( value ) ? value : fallback;
+}
+
+static int OPGM_ClientRopeAttachment( lua_State *L, int argument, const Vector *pOffset )
+{
+    if ( pOffset )
+        return -1;
+
+    const double value = luaL_checknumber( L, argument );
+    return value >= -32768 && value <= 32767 ? static_cast<int>( value ) : 0;
+}
+
+LUA_BINDING_BEGIN( Entities, CreateClientRope, "library", "Creates a clientside rope between two entities.", "client" )
+{
+    CBaseEntity *pStart = luaL_checkentity( L, 1 );
+    const Vector *pStartOffset = static_cast<const Vector *>( luaL_testudata( L, 2, "Vector" ) );
+    const int startAttachment = OPGM_ClientRopeAttachment( L, 2, pStartOffset );
+    CBaseEntity *pEnd = luaL_checkentity( L, 3 );
+    const Vector *pEndOffset = static_cast<const Vector *>( luaL_testudata( L, 4, "Vector" ) );
+    const int endAttachment = OPGM_ClientRopeAttachment( L, 4, pEndOffset );
+
+    float width = 2;
+    int segments = 8;
+    int slack = 0;
+    bool noGravity = false;
+    const char *pMaterial = "cable/cable";
+    if ( !lua_isnoneornil( L, 5 ) )
+    {
+        luaL_checktype( L, 5, LUA_TTABLE );
+        width = OPGM_ClientRopeNumber( L, "width", width );
+        segments = static_cast<int>( clamp( OPGM_ClientRopeNumber( L, "segments", segments ), 2.0f, 10.0f ) );
+        slack = static_cast<int>( clamp( OPGM_ClientRopeNumber( L, "slack", slack ), -1073741824.0f, 1073741824.0f ) );
+        const float gravityValue = OPGM_ClientRopeNumber( L, "nogravity", 0 );
+        noGravity = gravityValue >= 1 || gravityValue <= -1;
+        lua_getfield( L, 5, "material" );
+        if ( const char *pName = lua_tostring( L, -1 ) )
+            pMaterial = pName;
+    }
+
+    C_RopeKeyframe *pRope = C_RopeKeyframe::CreateLuaRope( pStart, pEnd,
+        startAttachment, endAttachment, pStartOffset, pEndOffset, width, pMaterial, segments, slack, noGravity );
+    if ( !pRope )
+        return 0;
+
+    lua_pushentity( L, pRope );
+    return 1;
+}
+LUA_BINDING_END( "Entity", "The created clientside rope." )
 #endif
 
 #define MAX_ENTITYARRAY 1024
-
-// HL2SB GMod compat: GMod's find* functions accept a trailing-asterisk
-// wildcard ("minecraft_block*", "mcblock*"); stock class-name matching broke
-// every addon that relies on it (the minecraft SWEP cleans up with
-// ents.FindByName("mcblock*") / ents.FindByClass("minecraft_block*")).
-static bool HL2SB_EntityNameMatch( const char *pszName, const char *pszPattern )
-{
-	int nPattern = Q_strlen( pszPattern );
-	if ( nPattern > 0 && pszPattern[ nPattern - 1 ] == '*' )
-		return !Q_strncmp( pszName, pszPattern, nPattern - 1 );
-	return !Q_strcmp( pszName, pszPattern );
-}
 
 static bool HL2SB_ClassPatternMatch( const char *name, const char *pattern )
 {
@@ -123,11 +173,38 @@ LUA_BINDING_BEGIN( Entities, Find, "library", "Finds the entity by its entity in
 LUA_BINDING_END( "Entity", "The found entity or NULL entity" )
 
 #ifndef CLIENT_DLL
+bool OPGM_RegisterRuntimeNextBot( lua_State *L, const char *pszClassName )
+{
+    if ( EntityFactoryDictionary()->FindFactory( pszClassName ) )
+        return false;
+
+    const int nTop = lua_gettop( L );
+    lua_getglobal( L, "scripted_ents" );
+    bool bNextBot = false;
+    if ( lua_istable( L, -1 ) && luasrc_PushScriptField( L, -1, "Get" ) )
+    {
+        lua_pushstring( L, pszClassName );
+        if ( luasrc_pcall( L, 1, 1, 0 ) == 0 && lua_istable( L, -1 ) )
+        {
+            // Get returns a copy with the base's inherited fields merged in.
+            lua_pushliteral( L, "Type" );
+            lua_rawget( L, -2 );
+            bNextBot = lua_type( L, -1 ) == LUA_TSTRING && !Q_stricmp( lua_tostring( L, -1 ), "nextbot" );
+        }
+    }
+    lua_settop( L, nTop );
+
+    if ( bNextBot )
+        RegisterLuaNextBot( pszClassName );
+    return bNextBot;
+}
+
 LUA_BINDING_BEGIN( Entities, CreateByName, "library", "Creates an entity by the given class name", "server" )
 {
     const char *pszClassName = LUA_BINDING_ARGUMENT( luaL_checkstring, 1, "className" );
 
     LUA_EXPECTED_SCRIPTED_LIBRARY_BEGIN( LUA_SCRIPTEDENTITIESLIBNAME );
+    OPGM_RegisterRuntimeNextBot( L, pszClassName );
     CBaseEntity *pEntity = CreateEntityByName( pszClassName );
     LUA_EXPECTED_SCRIPTED_LIBRARY_END( LUA_SCRIPTEDENTITIESLIBNAME );
 
@@ -219,6 +296,28 @@ LUA_BINDING_BEGIN( Entities, GetAlongRay, "library", "Finds all entities along t
 }
 LUA_BINDING_END( "table", "A table of entities found.", "integer", "The number of entities found." )
 
+LUA_BINDING_BEGIN( Entities, FindAlongRay, "library", "Finds all entities along a ray or swept box." )
+{
+    const Vector start = luaL_checkvector( L, 1 );
+    const Vector end = luaL_checkvector( L, 2 );
+    Ray_t ray;
+    if ( luaL_testudata( L, 3, LUA_VECTORLIBNAME ) )
+        ray.Init( start, end, luaL_checkvector( L, 3 ), luaL_checkvector( L, 4 ) );
+    else
+        ray.Init( start, end );
+
+    CBaseEntity *entities[8192];
+    const int count = UTIL_EntitiesAlongRay( entities, ARRAYSIZE( entities ), ray, 0 );
+    lua_createtable( L, count, 0 );
+    for ( int i = 0; i < count; ++i )
+    {
+        CBaseEntity::PushLuaInstanceSafe( L, entities[i] );
+        lua_rawseti( L, -2, i + 1 );
+    }
+    return 1;
+}
+LUA_BINDING_END( "table", "A sequential table of entities along the ray." )
+
 LUA_BINDING_BEGIN( Entities, GetInBox, "library", "Finds all entities in the given box. Note that clientPartitionMask is only available on the client." )
 {
     CBaseEntity *pList[MAX_ENTITYARRAY];
@@ -255,10 +354,7 @@ LUA_BINDING_BEGIN( Entities, GetInSphere, "library", "Finds all entities in the 
     Vector position = LUA_BINDING_ARGUMENT( luaL_checkvector, 1, "position" );
     float radius = LUA_BINDING_ARGUMENT( luaL_checknumber, 2, "radius" );
 
-    // HL2SB: 0 means "no flag filter" -- the server reads a non-zero mask as a
-    // requirement (util.cpp:317) and this defaulted to
-    // PARTITION_CLIENT_NON_STATIC_EDICTS = 1<<7 = FL_ATCONTROLS, so on the server
-    // every call came back empty.  See the note on FindInSphere below.
+    // A zero entity flag mask leaves candidates unfiltered by flags.
     int flagMask = LUA_BINDING_ARGUMENT_WITH_DEFAULT( luaL_optinteger, 3, 0, "flagMask" );
 
 #ifdef CLIENT_DLL
@@ -451,6 +547,57 @@ static int Entities_FindByClass( lua_State *L )
 }
 LUA_REGISTER_METHOD( Entities_luaRegistry, "FindByClass", Entities_FindByClass )
 
+#ifdef CLIENT_DLL
+LUA_BINDING_BEGIN( Entities, FindByName, "library", "Returns an empty table because map target names are not networked.", "client" )
+{
+    lua_newtable( L );
+    return 1;
+}
+LUA_BINDING_END( "table", "An empty table." )
+#endif
+
+LUA_BINDING_BEGIN( Entities, FindByModel, "library", "Finds all entities whose model matches the given pattern." )
+{
+    const char *name = luaL_checkstring( L, 1 );
+#ifndef CLIENT_DLL
+    if ( !lua_isnoneornil( L, 2 ) )
+    {
+        CBaseEntity *start = luaL_checkentity( L, 2 );
+        CBaseEntity::PushLuaInstanceSafe( L, gEntList.FindEntityByModel( start, name ) );
+        return 1;
+    }
+#endif
+    lua_newtable( L );
+    CBaseEntity *entity = NULL;
+    int result = 0;
+#ifdef CLIENT_DLL
+    while ( ( entity = ClientEntityList().NextBaseEntity( entity ) ) != NULL )
+#else
+    while ( ( entity = gEntList.NextEnt( entity ) ) != NULL )
+#endif
+    {
+        if ( entity->IsMarkedForDeletion() )
+            continue;
+        CBaseCombatWeapon *weapon = entity->MyCombatWeaponPointer();
+        const char *modelName = weapon ? weapon->GetWorldModel() : STRING( entity->GetModelName() );
+#ifdef CLIENT_DLL
+        if ( !weapon && ( !modelName || !*modelName ) && entity->GetModel() )
+            modelName = modelinfo->GetModelName( entity->GetModel() );
+#endif
+        if ( !modelName || !*modelName )
+            continue;
+        char normalizedName[MAX_PATH];
+        Q_strncpy( normalizedName, modelName, sizeof( normalizedName ) );
+        Q_FixSlashes( normalizedName, '/' );
+        if ( !HL2SB_ClassPatternMatch( normalizedName, name ) )
+            continue;
+        CBaseEntity::PushLuaInstanceSafe( L, entity );
+        lua_rawseti( L, -2, ++result );
+    }
+    return 1;
+}
+LUA_BINDING_END( "table", "A sequential table of entities with matching models." )
+
 // GAME_DLL resumes: everything below (nearest/within/by-model finders) is
 // server-side gEntList work, tagged "server" in its binding docs.
 #ifdef GAME_DLL
@@ -478,21 +625,7 @@ LUA_BINDING_BEGIN( Entities, FindByClassWithin, "library", "Finds an entity by i
 }
 LUA_BINDING_END( "Entity", "The entity found, or NULL if not found." )
 
-LUA_BINDING_BEGIN( Entities, FindByModel, "library", "Finds an entity by its model name", "server" )
-{
-    const char *modelName = LUA_BINDING_ARGUMENT( luaL_checkstring, 1, "modelName" );
-    CBaseEntity *startEntity = LUA_BINDING_ARGUMENT_WITH_DEFAULT( luaL_optentity, 2, NULL, "startEntity" );
-
-    CBaseEntity::PushLuaInstanceSafe( L, gEntList.FindEntityByModel( startEntity, modelName ) );
-    return 1;
-}
-LUA_BINDING_END( "Entity", "The entity found, or NULL if not found." )
-
-// HL2SB GMod compat: ents.FindByName( pattern ) answers a TABLE of every
-// entity whose targetname matches and accepts GMod's trailing-asterisk
-// wildcard ("mcblock*" -- the minecraft addon tags every block with it).
-// Server-only: the client entity list carries no targetnames.
-LUA_BINDING_BEGIN( Entities, FindByName, "library", "Finds all entities whose name matches (trailing * = prefix wildcard)", "server" )
+LUA_BINDING_BEGIN( Entities, FindByName, "library", "Finds all entities whose target name matches.", "server" )
 {
     const char *pszPattern = LUA_BINDING_ARGUMENT( luaL_checkstring, 1, "name" );
 
@@ -500,19 +633,43 @@ LUA_BINDING_BEGIN( Entities, FindByName, "library", "Finds all entities whose na
 
     CBaseEntity *pEnt = NULL;
     int i = 0;
-    while ( ( pEnt = gEntList.NextEnt( pEnt ) ) != NULL )
+    while ( ( pEnt = gEntList.FindEntityByName( pEnt, pszPattern ) ) != NULL )
     {
-        if ( HL2SB_EntityNameMatch( STRING( pEnt->GetEntityName() ), pszPattern ) )
-        {
-            lua_pushinteger( L, ++i );
-            CBaseEntity::PushLuaInstanceSafe( L, pEnt );
-            lua_settable( L, -3 );
-        }
+        CBaseEntity::PushLuaInstanceSafe( L, pEnt );
+        lua_rawseti( L, -2, ++i );
     }
 
     return 1;
 }
 LUA_BINDING_END( "table", "A table of every entity whose name matches." )
+
+extern CBaseEntity *OPGM_FindMapCreatedEntity( int mapID );
+
+LUA_BINDING_BEGIN( Entities, GetMapCreatedEntity, "library", "Finds a live entity by its map creation ID.", "server" )
+{
+    const lua_Number mapID = luaL_checknumber( L, 1 );
+    if ( !( mapID >= 0 && mapID <= INT_MAX ) )
+        return 0;
+    CBaseEntity *entity = OPGM_FindMapCreatedEntity( static_cast<int>( mapID ) );
+    if ( !entity )
+        return 0;
+    CBaseEntity::PushLuaInstanceSafe( L, entity );
+    return 1;
+}
+LUA_BINDING_END( "Entity", "The entity with that map creation ID, if it exists." )
+
+LUA_BINDING_BEGIN( Entities, FireTargets, "library", "Fires a use event on entities matching a target name.", "server" )
+{
+    const char *name = luaL_checkstring( L, 1 );
+    CBaseEntity *activator = lua_toentity( L, 2 );
+    CBaseEntity *caller = lua_toentity( L, 3 );
+    const lua_Number use = lua_tonumber( L, 4 );
+    const int type = use > USE_OFF && use <= INT_MAX
+        ? MIN( static_cast<int>( use ), static_cast<int>( USE_TOGGLE ) ) : USE_OFF;
+    FireTargets( name, activator, caller, static_cast<USE_TYPE>( type ), lua_tonumber( L, 5 ) );
+    return 0;
+}
+LUA_BINDING_END()
 
 LUA_BINDING_BEGIN( Entities, FindByNameNearest, "library", "Finds the nearest entity by its name", "server" )
 {
@@ -746,28 +903,6 @@ LUA_BINDING_END( "boolean", "True if the entity is valid, false otherwise." )
 
 #endif  // GAME_DLL
 
-// HL2SB: GMod's ents.FindInSphere() answers a TABLE of every entity in the
-// sphere; this fork's version answered the single one gEntList happened to find
-// first.  That is not a difference a script can survive:
-//
-//     for k, v in pairs( ents.FindInSphere( self:GetPos(), 100 ) ) do
-//
-// SCP-096's FindEnemy() opens with exactly that line (init.lua:201-202) and the
-// userdata it got instead raised
-//
-//     init.lua:202: bad argument #1 to 'for iterator' (table expected, got CBaseAnimating)
-//
-// on the behaviour coroutine's FIRST frame -- which base_nextbot's BehaveUpdate
-// answers by dropping the thread, so the bot never ran a line of its AI again and
-// stood still with a clean log.  The GMod-compatible table implementation already
-// existed right above as Entities.GetInSphere() (and sh_init.lua:139 aliased one
-// to the other, but that file is not loaded); it is used here now.
-//
-// 2026-09-18: moved OUT of the GAME_DLL block below and given a client branch.
-// GMod's ents.FindInSphere is SHARED, and SWEP:Reload runs on both realms --
-// cod_c4's pickup (weapons/seal6-c4/shared.lua:317) raised "attempt to call a
-// nil value (field 'FindInSphere')" on the client because the binding did not
-// exist there at all.
 LUA_BINDING_BEGIN( Entities, FindInSphere, "library", "Finds all entities within a radius" )
 {
     Vector position = LUA_BINDING_ARGUMENT( luaL_checkvector, 1, "position" );
@@ -784,31 +919,39 @@ LUA_BINDING_BEGIN( Entities, FindInSphere, "library", "Finds all entities within
     }
     return 1;
 #else
-    CBaseEntity *pList[MAX_ENTITYARRAY];
-
-    // HL2SB: the flag mask must default to 0 ("do not filter").  The server's
-    // UTIL_EntitiesInSphere() reads a non-zero mask as a requirement --
-    //     util.cpp:317  if ( m_flagMask && !( pEntity->GetFlags() & m_flagMask ) ) continue;
-    // -- and every engine caller passes 0.  This used to default to
-    // PARTITION_CLIENT_NON_STATIC_EDICTS, which is (1 << 7) = FL_ATCONTROLS on the
-    // server: the table came back EMPTY for every query, and SCP-096's attack
-    // loop, SeeMe, SeeMe2, its prop/door scans and playernear() all iterate it --
-    // an empty table is silent, which is how "it never looks at me" and "it never
-    // hits me" survived every other fix.
-    int flagMask = LUA_BINDING_ARGUMENT_WITH_DEFAULT( luaL_optinteger, 3, 0, "flagMask" );
-
-    int partitionMask = LUA_BINDING_ARGUMENT_WITH_DEFAULT( luaL_optinteger, 4, PARTITION_CLIENT_NON_STATIC_EDICTS, "partitionMask" );
-    int count = UTIL_EntitiesInSphere( pList, MAX_ENTITYARRAY, position, radius, flagMask, partitionMask );
-
-    lua_newtable( L );
-
-    for ( int i = 0; i < count; i++ )
+    if ( !lua_isnoneornil( L, 3 ) || !lua_isnoneornil( L, 4 ) )
     {
-        lua_pushinteger( L, i + 1 );
-        CBaseEntity::PushLuaInstanceSafe( L, pList[i] );
-        lua_settable( L, -3 );
+        // Explicit masks use the existing OpenGMod spatial query extension.
+        CBaseEntity *pList[MAX_ENTITYARRAY];
+        int flagMask = LUA_BINDING_ARGUMENT_WITH_DEFAULT( luaL_optinteger, 3, 0, "flagMask" );
+        int partitionMask = LUA_BINDING_ARGUMENT_WITH_DEFAULT( luaL_optinteger, 4, PARTITION_CLIENT_NON_STATIC_EDICTS, "partitionMask" );
+        int count = UTIL_EntitiesInSphere( pList, MAX_ENTITYARRAY, position, radius, flagMask, partitionMask );
+        lua_createtable( L, count, 0 );
+        for ( int i = 0; i < count; ++i )
+        {
+            CBaseEntity::PushLuaInstanceSafe( L, pList[i] );
+            lua_rawseti( L, -2, i + 1 );
+        }
+        return 1;
     }
 
+    lua_newtable( L );
+    CBaseEntity *pEntity = NULL;
+    int index = 0;
+    while ( ( pEntity = ClientEntityList().NextBaseEntity( pEntity ) ) != NULL )
+    {
+        if ( pEntity->IsMarkedForDeletion() )
+            continue;
+
+        const CCollisionProperty *collision = pEntity->CollisionProp();
+        Vector center;
+        collision->WorldToCollisionSpace( position, &center );
+        if ( !IsBoxIntersectingSphere( collision->OBBMins(), collision->OBBMaxs(), center, radius ) )
+            continue;
+
+        CBaseEntity::PushLuaInstanceSafe( L, pEntity );
+        lua_rawseti( L, -2, ++index );
+    }
     return 1;
 #endif
 }
@@ -826,6 +969,16 @@ LUA_BINDING_BEGIN( Entities, FirstInList, "library", "Gets the first entity in t
 }
 LUA_BINDING_END( "Entity", "The first entity in the entity list." )
 
+static bool OPGM_EntsIsPendingRemoval( CBaseEntity *entity )
+{
+#ifdef CLIENT_DLL
+    return entity->IsMarkedForDeletion();
+#else
+    extern bool OPGM_IsLuaEntityPendingRemoval( CBaseEntity *entity );
+    return OPGM_IsLuaEntityPendingRemoval( entity );
+#endif
+}
+
 LUA_BINDING_BEGIN( Entities, GetAll, "library", "Gets all entities in the list" )
 {
     lua_newtable( L );
@@ -838,6 +991,8 @@ LUA_BINDING_BEGIN( Entities, GetAll, "library", "Gets all entities in the list" 
     while ( ( pEnt = gEntList.NextEnt( pEnt ) ) != NULL )
 #endif
     {
+        if ( OPGM_EntsIsPendingRemoval( pEnt ) )
+            continue;
         lua_pushinteger( L, ++i );  // 1-based index for Lua
         CBaseEntity::PushLuaInstanceSafe( L, pEnt );
         lua_settable( L, -3 );
@@ -946,12 +1101,28 @@ LUA_BINDING_END( "Entity", "The next entity in the entity list." )
 
 LUA_BINDING_BEGIN( Entities, GetCount, "library", "Gets the number of entities in the list" )
 {
+    if ( lua_toboolean( L, 1 ) )
+    {
 #ifdef CLIENT_DLL
-    lua_pushinteger( L, ClientEntityList().NumberOfEntities() );
+        lua_pushinteger( L, ClientEntityList().NumberOfEntities( true ) );
 #else
-    lua_pushinteger( L, gEntList.NumberOfEntities() );
+        lua_pushinteger( L, gEntList.NumberOfEntities() );
 #endif
+        return 1;
+    }
 
+    CBaseEntity *entity = NULL;
+    int count = 0;
+#ifdef CLIENT_DLL
+    while ( ( entity = ClientEntityList().NextBaseEntity( entity ) ) != NULL )
+#else
+    while ( ( entity = gEntList.NextEnt( entity ) ) != NULL )
+#endif
+    {
+        if ( !OPGM_EntsIsPendingRemoval( entity ) )
+            ++count;
+    }
+    lua_pushinteger( L, count );
     return 1;
 }
 LUA_BINDING_END( "integer", "The number of entities in the entity list." )

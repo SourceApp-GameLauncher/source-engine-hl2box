@@ -217,6 +217,9 @@ IMPLEMENT_CLIENTCLASS_DT(C_BaseAnimating, DT_BaseAnimating, CBaseAnimating)
 	RecvPropFloat( RECVINFO( m_fadeMinDist ) ), 
 	RecvPropFloat( RECVINFO( m_fadeMaxDist ) ), 
 	RecvPropFloat( RECVINFO( m_flFadeScale ) ), 
+#ifdef LUA_SDK
+	RecvPropVector( RECVINFO( m_OverrideViewTarget ) ),
+#endif
 
 END_RECV_TABLE()
 
@@ -629,6 +632,10 @@ void C_ClientRagdoll::SetupWeights( const matrix3x4_t *pBoneToWorld, int nFlexWe
 		{
 			Vector local, tmp;
 			local.Init( 1000.0f, 0.0f, 0.0f );
+#ifdef LUA_SDK
+			if ( !m_OverrideViewTarget.IsZero() )
+				local = m_OverrideViewTarget;
+#endif
 			VectorTransform( local, attToWorld, tmp );
 			modelrender->SetViewTarget( GetModelPtr(), GetBody(), tmp );
 		}
@@ -766,6 +773,9 @@ C_BaseAnimating::C_BaseAnimating() :
 	m_flModelScale = 1.0f;
 
 	m_iEyeAttachment = 0;
+#ifdef LUA_SDK
+	m_OverrideViewTarget.Init();
+#endif
 #ifdef _XBOX
 	m_iAccumulatedBoneMask = 0;
 #endif
@@ -1411,6 +1421,11 @@ void C_BaseAnimating::GetBoneControllers(float controllers[MAXSTUDIOBONECTRLS])
 	{
 		controllers[ i ] = m_flEncodedController[ i ];
 	}
+}
+
+float C_BaseAnimating::OPGM_GetEncodedBoneController( int iController ) const
+{
+	return m_flEncodedController[iController];
 }
 
 float C_BaseAnimating::GetPoseParameter( int iPoseParameter )
@@ -4106,6 +4121,22 @@ void C_BaseAnimating::FireEvent( const Vector& origin, const QAngle& angles, int
 	QAngle attachAngles;
 
 #if defined ( HL2SB )
+	if ( L != NULL && IsPlayer() )
+	{
+		BEGIN_LUA_CALL_HOOK( "PlayerFireAnimationEvent" );
+			lua_pushentity( L, this );
+			lua_pushvector( L, origin );
+			lua_pushangle( L, angles );
+			lua_pushnumber( L, event );
+			lua_pushstring( L, options ? options : "" );
+		END_LUA_CALL_HOOK( 5, 1 );
+
+		const bool bHandled = lua_isboolean( L, -1 ) && lua_toboolean( L, -1 );
+		lua_pop( L, 1 );
+		if ( bHandled )
+			return;
+	}
+
 	if ( L != NULL && lua_isrefvalid( L, m_nTableReference ) &&
 		 ( IsNextBot() || dynamic_cast<C_BaseScripted *>( this ) != NULL ) )
 	{

@@ -118,8 +118,10 @@
 #include "ai_senses.h"
 #include "hl2sb_lua_errors.h"
 #include "ai_navigator.h"		// CAI_Navigator: goals, arrivals, waypoints
+#include "ai_route.h"
 #include "ai_moveprobe.h"		// CAI_MoveProbe: blocking entity
 #include "ai_squad.h"			// CAI_Squad / g_AI_SquadManager
+#include "ai_network.h"
 #include "ai_memory.h"			// CAI_Enemies / AI_EnemyInfo_t
 #include "ai_baseactor.h"		// CAI_BaseActor: expressions
 #include "baseflex.h"			// CBaseFlex::SentenceStop
@@ -130,6 +132,7 @@
 #include "NextBotInterface.h"		// INextBot: range, vision, body
 #include "NextBotBodyInterface.h"	// IBody::GetSolidMask
 #include "NextBotVisionInterface.h"	// IVision: FOV, IsAbleToSee, GetMaxVisionRange
+#include "luanextbot.h"
 #endif
 
 // HL2SB: GMod's typed-metatable creation, exported from lua_shared.  Declared
@@ -445,8 +448,10 @@ static int NPC_HasEnemyEluded (lua_State *L) {
 
 static int NPC_ClearEnemyMemory (lua_State *L) {
   lua_NPC *pNPC = ToNPC(L, 1);
-  if (pNPC != NULL)
-    pNPC->ClearEnemyMemory();
+  if (pNPC != NULL && pNPC->GetEnemies() != NULL) {
+    CBaseEntity *pEnemy = lua_isnoneornil(L, 2) ? pNPC->GetEnemy() : luaL_checkentity(L, 2);
+    pNPC->GetEnemies()->ClearMemory(pEnemy);
+  }
   return 0;
 }
 
@@ -1610,7 +1615,7 @@ static int NPC_AdvancePath (lua_State *L) {
     return 0;
 
   CAI_Navigator *pNavigator = pNPC->GetNavigator();
-  if (pNavigator != NULL)
+  if (pNavigator != NULL && pNavigator->GetPath() != NULL && pNavigator->GetPath()->GetCurWaypoint() != NULL)
     pNavigator->AdvancePath();
   return 0;
 }
@@ -2211,11 +2216,6 @@ static int NPC_UseLeadBehavior (lua_State *L) {
 ** self-reference fields, the scripted-class table and the engine field
 ** reads) -- delegating instead of copying keeps that behaviour in one place.
 **
-** That chain is also how the remaining GMod entries stay reachable without a
-** second binding: BecomeRagdoll / AddRelationship-shaped helpers that live on
-** the shared Entity / Animating metatables resolve through it (the NPC table
-** itself carries its own AddRelationship above, because GMod documents it
-** with the NPC-specific single-string form).
 ** ===========================================================================
 */
 
@@ -2316,6 +2316,8 @@ static const luaL_Reg NPCmeta[] = {
   {NULL, NULL}
 };
 #else
+extern int OPGM_LuaNPCBecomeRagdoll( lua_State *L );
+
 static const luaL_Reg NPCmeta[] = {
   {"AddClassRelationship", NPC_AddClassRelationship},
   {"AddEntityRelationship", NPC_AddEntityRelationship},
@@ -2323,6 +2325,7 @@ static const luaL_Reg NPCmeta[] = {
   {"AdvancePath", NPC_AdvancePath},
   {"AlertSound", NPC_AlertSound},
   {"AutoMovement", NPC_AutoMovement},
+  {"BecomeRagdoll", OPGM_LuaNPCBecomeRagdoll},
   {"CapabilitiesAdd", NPC_CapabilitiesAdd},
   {"CapabilitiesClear", NPC_CapabilitiesClear},
   {"CapabilitiesGet", NPC_CapabilitiesGet},
@@ -2520,11 +2523,59 @@ static int ai_GetTaskID( lua_State *L ) {
   return 1;
 }
 
+static int ai_GetScheduleID( lua_State *L ) {
+  lua_pushnumber( L, CAI_BaseNPC::GetScheduleID( luaL_checkstring( L, 1 ) ) );
+  return 1;
+}
+
+static int ai_GetNodeCount( lua_State *L ) {
+  lua_pushnumber( L, g_pBigAINet ? g_pBigAINet->NumNodes() : 0 );
+  return 1;
+}
+
 static int ai_GetSquadMemberCount( lua_State *L ) {
   CAI_Squad *squad = g_AI_SquadManager.FindSquad( AllocPooledString( luaL_checkstring( L, 1 ) ) );
   lua_pushnumber( L, squad ? squad->NumMembers( false ) : 0 );
   return 1;
 }
+
+static int ai_GetSquadLeader( lua_State *L ) {
+  CAI_Squad *squad = g_AI_SquadManager.FindSquad( AllocPooledString( luaL_checkstring( L, 1 ) ) );
+  if ( !squad )
+    return 0;
+
+  CBaseEntity::PushLuaInstanceSafe( L, squad->GetLeader() );
+  return 1;
+}
+
+static int ai_GetSquadMembers( lua_State *L ) {
+  CAI_Squad *squad = g_AI_SquadManager.FindSquad( AllocPooledString( luaL_checkstring( L, 1 ) ) );
+  if ( !squad )
+    return 0;
+
+  lua_createtable( L, squad->NumMembers( false ), 0 );
+  AISquadIter_t iterator;
+  int index = 1;
+  for ( CAI_BaseNPC *member = squad->GetFirstMember( &iterator, true ); member;
+    member = squad->GetNextMember( &iterator, true ) )
+  {
+    if ( !member->IsAlive() )
+      continue;
+    CBaseEntity::PushLuaInstanceSafe( L, member );
+    lua_rawseti( L, -2, index++ );
+  }
+  return 1;
+}
+
+static const luaL_Reg aiFunctions[] = {
+  { "GetScheduleID", ai_GetScheduleID },
+  { "GetTaskID", ai_GetTaskID },
+  { "GetSquadLeader", ai_GetSquadLeader },
+  { "GetSquadMemberCount", ai_GetSquadMemberCount },
+  { "GetSquadMembers", ai_GetSquadMembers },
+  { "GetNodeCount", ai_GetNodeCount },
+  { NULL, NULL }
+};
 #endif
 
 LUALIB_API int luaopen_NPC_shared (lua_State *L) {
@@ -2534,10 +2585,7 @@ LUALIB_API int luaopen_NPC_shared (lua_State *L) {
     lua_pop( L, 1 );
     lua_newtable( L );
   }
-  lua_pushcfunction( L, ai_GetTaskID );
-  lua_setfield( L, -2, "GetTaskID" );
-  lua_pushcfunction( L, ai_GetSquadMemberCount );
-  lua_setfield( L, -2, "GetSquadMemberCount" );
+  luaL_setfuncs( L, aiFunctions, 0 );
   lua_setglobal( L, "ai" );
 #endif
   /* HL2SB: GMod-shaped creation -- the type id (9 = TYPE_ENTITY, the same
@@ -2568,10 +2616,8 @@ LUALIB_API int luaopen_NPC_shared (lua_State *L) {
 */
 
 #ifndef CLIENT_DLL
-/* Per-entity storage for the two values whose interfaces have no setters in
-** this fork (IBody::GetSolidMask / IVision::GetMaxVisionRange are reads). */
-static const char *const s_pszKeyNBVisionRange = "hl2sb_nb_visionrange";
-static const char *const s_pszKeyNBSolidMask   = "hl2sb_nb_solidmask";
+int OPGM_LuaAnimatingBecomeRagdoll( lua_State *L );
+int OPGM_LuaNextBotBodyMoveXY( lua_State *L );
 
 static INextBot *ToNextBot (lua_State *L, int nArg) {
   CBaseEntity *pEntity = luaL_checkentity(L, nArg);
@@ -2649,66 +2695,52 @@ static int NextBot_SetFOV (lua_State *L) {
 
 static int NextBot_GetMaxVisionRange (lua_State *L) {
   INextBot *pBot = ToNextBot(L, 1);
-  CBaseEntity *pEntity = lua_toentity(L, 1);
-
-  float flStored = 0.0f;
-  if (pEntity != NULL && NPC_GetExtraNumber(L, pEntity, s_pszKeyNBVisionRange, &flStored)) {
-    lua_pushnumber(L, flStored);
-    return 1;
-  }
-
   IVision *pVision = (pBot != NULL) ? pBot->GetVisionInterface() : NULL;
   lua_pushnumber(L, pVision != NULL ? pVision->GetMaxVisionRange() : 0.0f);
   return 1;
 }
 
 static int NextBot_SetMaxVisionRange (lua_State *L) {
-  CBaseEntity *pEntity = lua_toentity(L, 1);
-  float flRange = (float)luaL_checknumber(L, 2);
-  if (pEntity != NULL) {
-    /* APPROXIMATE: IVision::GetMaxVisionRange is virtual read-only in this
-    ** fork; the value is kept per entity and answered back by
-    ** GetMaxVisionRange but does not change the vision component. */
-    lua_pushnumber(L, flRange);
-    NPC_SetExtraField(L, pEntity, s_pszKeyNBVisionRange);
-  }
+  CLuaNextBot *pBot = dynamic_cast<CLuaNextBot *>(luaL_checkentity(L, 1));
+  const float flRange = (float)luaL_checknumber(L, 2);
+  if (pBot != NULL)
+    pBot->OPGM_SetMaxVisionRange(flRange);
   return 0;
 }
 
 static int NextBot_GetSolidMask (lua_State *L) {
   INextBot *pBot = ToNextBot(L, 1);
-  CBaseEntity *pEntity = lua_toentity(L, 1);
-
-  /* Read through lua_tointeger, NOT the float helper: a collision mask is a
-  ** 32-bit bitfield (e.g. 0x0200400B > 2^24) and a float round-trip drops
-  ** the low bits.  Lua 5.4 integers keep it exact. */
-  if (pEntity != NULL) {
-    NPC_PushExtraField(L, pEntity, s_pszKeyNBSolidMask);
-    if (lua_isnumber(L, -1)) {
-      lua_Integer iStored = lua_tointeger(L, -1);
-      lua_pop(L, 1);
-      lua_pushinteger(L, iStored);
-      return 1;
-    }
-    lua_pop(L, 1);
-  }
-
   IBody *pBody = (pBot != NULL) ? pBot->GetBodyInterface() : NULL;
   lua_pushinteger(L, (lua_Integer)(pBody != NULL ? pBody->GetSolidMask() : 0));
   return 1;
 }
 
 static int NextBot_SetSolidMask (lua_State *L) {
-  CBaseEntity *pEntity = lua_toentity(L, 1);
-  int iMask = luaL_checkint(L, 2);
-  if (pEntity != NULL) {
-    /* APPROXIMATE: IBody::GetSolidMask is virtual read-only in this fork; the
-    ** value is kept per entity and answered back by GetSolidMask but does not
-    ** change the bot's collision filtering. */
-    lua_pushinteger(L, iMask);
-    NPC_SetExtraField(L, pEntity, s_pszKeyNBSolidMask);
-  }
+  CLuaNextBot *pBot = dynamic_cast<CLuaNextBot *>(luaL_checkentity(L, 1));
+  const unsigned int nMask = (unsigned int)luaL_checkinteger(L, 2);
+  if (pBot != NULL)
+    pBot->OPGM_SetSolidMask(nMask);
   return 0;
+}
+
+static int OPGM_NextBotBecomeRagdoll (lua_State *L) {
+  if (ToNextBot(L, 1) == NULL)
+    return luaL_argerror(L, 1, "NextBot expected");
+  return OPGM_LuaAnimatingBecomeRagdoll(L);
+}
+
+static int OPGM_NextBotStartActivity (lua_State *L) {
+  INextBot *pBot = ToNextBot(L, 1);
+  const Activity activity = (Activity)luaL_checkinteger(L, 2);
+  if (pBot != NULL)
+    pBot->GetBodyInterface()->StartActivity(activity);
+  return 0;
+}
+
+static int OPGM_NextBotGetActivity (lua_State *L) {
+  INextBot *pBot = ToNextBot(L, 1);
+  lua_pushinteger(L, pBot != NULL ? pBot->GetBodyInterface()->GetActivity() : ACT_INVALID);
+  return 1;
 }
 
 static int NextBot_GetLastKnownArea (lua_State *L) {
@@ -2815,7 +2847,10 @@ static const luaL_Reg NextBotmeta[] = {
 #ifdef CLIENT_DLL
   {"IsNextBot", NextBot_IsNextBot},
 #else
+  {"BecomeRagdoll", OPGM_NextBotBecomeRagdoll},
+  {"BodyMoveXY", OPGM_LuaNextBotBodyMoveXY},
   {"ClearLastKnownArea", NextBot_ClearLastKnownArea},
+  {"GetActivity", OPGM_NextBotGetActivity},
   {"GetFOV", NextBot_GetFOV},
   {"GetLastKnownArea", NextBot_GetLastKnownArea},
   {"GetMaxVisionRange", NextBot_GetMaxVisionRange},
@@ -2827,6 +2862,7 @@ static const luaL_Reg NextBotmeta[] = {
   {"SetFOV", NextBot_SetFOV},
   {"SetMaxVisionRange", NextBot_SetMaxVisionRange},
   {"SetSolidMask", NextBot_SetSolidMask},
+  {"StartActivity", OPGM_NextBotStartActivity},
 #endif
   {"__index", NextBot___index},
   {"__newindex", NextBot___newindex},

@@ -54,6 +54,26 @@ using namespace vgui;
 // Panel address cannot inherit a dead panel's dock type/margins.
 static void HL2SBDockInfo_Remove( vgui::Panel *pPanel );
 
+struct OPGMChildRemovalCallback
+{
+	Panel *child;
+	Panel *parent;
+	const OPGMChildRemovalCallback *previous;
+};
+
+static const OPGMChildRemovalCallback *s_OPGMChildRemovalCallback = NULL;
+
+static bool OPGM_IsPanelInChildRemovalCallback(Panel *panel)
+{
+	for (const OPGMChildRemovalCallback *active = s_OPGMChildRemovalCallback; active; active = active->previous)
+	{
+		if (ipanel()->HasParent(active->parent->GetVPanel(), panel->GetVPanel()) ||
+		    ipanel()->HasParent(active->child->GetVPanel(), panel->GetVPanel()))
+			return true;
+	}
+	return false;
+}
+
 #define TRIPLE_PRESS_MSEC	300
 
 const char *g_PinCornerStrings [] =
@@ -1580,19 +1600,19 @@ void Panel::SetParent(Panel *newParent)
 //-----------------------------------------------------------------------------
 void Panel::SetParent(VPANEL newParent)
 {
-	Panel *oldParent = GetParent();
+	if (newParent && IsMarkedForDeletion())
+		return;
+
+	PHandle oldParentHandle;
+	oldParentHandle.Set(GetParent());
+	PHandle self;
+	self.Set(this);
 	const bool wasDocked = IsDockedInParent();
 	const bool parentChanged = GetVParent() != newParent;
 
-	if (newParent)
-	{
-
-		ipanel()->SetParent(GetVPanel(), newParent);
-	}
-	else
-	{
-		ipanel()->SetParent(GetVPanel(), NULL);
-	}
+	ipanel()->SetParent(GetVPanel(), newParent);
+	if (!self.Get())
+		return;
 
 	if (GetVParent() )
 	{
@@ -1611,10 +1631,21 @@ void Panel::SetParent(VPANEL newParent)
 	}
 
 	UpdateSiblingPin();
+	Panel *oldParent = oldParentHandle.Get();
 	if ( parentChanged && wasDocked )
 	{
 		if ( oldParent ) oldParent->InvalidateLayout( false );
 		InvalidateParentLayout( false );
+	}
+
+	if (oldParent && oldParent != GetParent() && !oldParent->IsMarkedForDeletion())
+	{
+		KeyValues *message = new KeyValues("OPGMPanelChildRemoved");
+		const OPGMChildRemovalCallback active = { this, oldParent, s_OPGMChildRemovalCallback };
+		s_OPGMChildRemovalCallback = &active;
+		oldParent->OnMessage(message, GetVPanel());
+		s_OPGMChildRemovalCallback = active.previous;
+		message->deleteThis();
 	}
 }
 
@@ -1847,6 +1878,12 @@ bool Panel::IsAutoDeleteSet()
 //-----------------------------------------------------------------------------
 void Panel::DeletePanel()
 {
+	if (OPGM_IsPanelInChildRemovalCallback(this))
+	{
+		MarkForDeletion();
+		return;
+	}
+
 	// Avoid re-entrancy
 	_flags.SetFlag( MARKED_FOR_DELETION );
 	_flags.ClearFlag( AUTODELETE_ENABLED );
@@ -2071,11 +2108,10 @@ bool Panel::ShouldHandleInputMessage()
 // answered with the mouse code, and a script that answers true swallows the
 // press -- the press never reaches the panel.
 //
-// vgui2 has no access to the script, so the game side installs a callback
-// with VGUI_SetOnMousePressAllowed().  The callback answers TRUE when the
-// press must be swallowed.
+// The game-side callback distinguishes presses from double presses and returns
+// true when the input must be swallowed.
 //-----------------------------------------------------------------------------
-typedef bool ( *VGUIOnMousePressAllowed_t )( Panel *panel, int mouseCode );
+typedef bool ( *VGUIOnMousePressAllowed_t )( Panel *panel, int mouseCode, bool bDoublePressed );
 static VGUIOnMousePressAllowed_t g_pVGUIOnMousePressAllowed = NULL;
 static void ( *g_pVGUIOnMouseReleased )( Panel *, int ) = NULL;
 
@@ -2084,14 +2120,14 @@ extern "C" void VGUI_SetOnMouseReleased( void ( *fn )( Panel *, int ) )
 	g_pVGUIOnMouseReleased = fn;
 }
 
-extern "C" void VGUI_SetOnMousePressAllowed( VGUIOnMousePressAllowed_t fn )
+extern "C" void OPGM_VGUI_SetOnMousePressAllowed( VGUIOnMousePressAllowed_t fn )
 {
 	g_pVGUIOnMousePressAllowed = fn;
 }
 
 void Panel::InternalMousePressed(int code)
 {
-	if ( g_pVGUIOnMousePressAllowed && g_pVGUIOnMousePressAllowed( this, code ) )
+	if ( g_pVGUIOnMousePressAllowed && g_pVGUIOnMousePressAllowed( this, code, false ) )
 		return;
 
 	long curtime = system()->GetTimeMillis();
@@ -2169,7 +2205,7 @@ void Panel::InternalMousePressed(int code)
 void Panel::InternalMouseDoublePressed(int code)
 {
 	// The reference client consults the same hook on the double press.
-	if ( g_pVGUIOnMousePressAllowed && g_pVGUIOnMousePressAllowed( this, code ) )
+	if ( g_pVGUIOnMousePressAllowed && g_pVGUIOnMousePressAllowed( this, code, true ) )
 		return;
 
 	m_lLastDoublePressTime = system()->GetTimeMillis();
@@ -6137,6 +6173,11 @@ void Panel::PreparePanelMap( PanelMap_t *panelMap )
 //-----------------------------------------------------------------------------
 void Panel::OnDelete()
 {
+	if (OPGM_IsPanelInChildRemovalCallback(this))
+	{
+		MarkForDeletion();
+		return;
+	}
 #ifdef WIN32
 	Assert( IsX360() || ( IsPC() && _heapchk() == _HEAPOK ) );
 #endif

@@ -91,6 +91,7 @@ bool HL2SB_LoadClientDerma( struct lua_State *state );
 #include "iclientmode.h"
 #include "con_nprint.h"
 #include "inputsystem/iinputsystem.h"
+#include "engine/opgm_lifecycle_hooks.h"
 #include "appframework/IAppSystemGroup.h"
 #include "scenefilecache/ISceneFileCache.h"
 #include "tier2/tier2dm.h"
@@ -581,6 +582,60 @@ public:
 };
 
 EXPOSE_SINGLE_INTERFACE( CGameClientExports, IGameClientExports, GAMECLIENTEXPORTS_INTERFACE_VERSION );
+
+#ifdef LUA_SDK
+class COPGMClientLifecycleHooks : public IOPGMClientLifecycleHooks
+{
+public:
+	bool ShouldShowPauseMenu() OVERRIDE
+	{
+		if ( !g_bLuaInitialized || !L || !engine->IsInGame() )
+			return true;
+		if ( inputsystem && ( inputsystem->IsButtonDown( KEY_LSHIFT ) || inputsystem->IsButtonDown( KEY_RSHIFT ) ) )
+			return true;
+
+		const int nTop = lua_gettop( L );
+		BEGIN_LUA_CALL_HOOK( "OnPauseMenuShow" );
+		END_LUA_CALL_HOOK( 0, 1 );
+		const bool bAllow = lua_gettop( L ) <= nTop || !lua_isboolean( L, -1 ) || lua_toboolean( L, -1 );
+		lua_settop( L, nTop );
+
+		if ( !bAllow )
+		{
+			static float flFirstDenial = 0;
+			static int nDenials = 0;
+			const float flNow = gpGlobals->realtime;
+			if ( nDenials == 0 || flNow - flFirstDenial >= 1.0f )
+			{
+				flFirstDenial = flNow;
+				nDenials = 0;
+			}
+
+			if ( ++nDenials == 4 )
+				Warning( "A Lua hook blocked the pause menu. Hold Shift and press Escape to open it.\n" );
+		}
+
+		return bAllow;
+	}
+
+	void ClientSignOnStateChanged( int nPlayerIndex, int nOldState, int nNewState ) OVERRIDE
+	{
+		if ( !g_bLuaInitialized || !L || nOldState == nNewState )
+			return;
+
+		player_info_t info;
+		const bool bKnownPlayer = nPlayerIndex > 0 && engine->GetPlayerInfo( nPlayerIndex, &info );
+		BEGIN_LUA_CALL_HOOK( "ClientSignOnStateChanged" );
+			if ( bKnownPlayer ) lua_pushinteger( L, info.userID );
+			else lua_pushnil( L );
+			lua_pushinteger( L, nOldState );
+			lua_pushinteger( L, nNewState );
+		END_LUA_CALL_HOOK( 3, 0 );
+	}
+};
+
+EXPOSE_SINGLE_INTERFACE( COPGMClientLifecycleHooks, IOPGMClientLifecycleHooks, OPGM_CLIENT_LIFECYCLE_HOOKS_VERSION );
+#endif
 
 class CClientDLLSharedAppSystems : public IClientDLLSharedAppSystems
 {
@@ -2091,32 +2146,11 @@ void CHLClient::LevelInitPreEntity( char const* pMapName )
 	if ( bLoadClientControls )
 		luasrc_dofile( L, LUA_ROOT "/skins/default.lua" );
 
-	// HL2SB: GMod's three gamemode-lifecycle hooks.  Nothing in this fork ever
-	// fired them, and they are not decoration -- the sandbox spawnmenu is
-	// created from one of them:
-	//
-	//   gamemodes/sandbox/gamemode/spawnmenu/spawnmenu.lua:236
-	//       hook.Add( "OnGamemodeLoaded", "CreateSpawnMenu", CreateSpawnMenu )
-	//   lua/includes/modules/menubar.lua:35
-	//       hook.Add( "OnGamemodeLoaded", "CreateMenuBar", ... )
-	//   gamemodes/sandbox/gamemode/shared.lua (GMod's) defines GM:OnGamemodeLoaded
-	//
-	// Without this dispatch both files register a hook that can never run, the
-	// global g_SpawnMenu is never created, and GM:OnSpawnMenuOpen (also from
-	// spawnmenu.lua) has no menu to open -- the console command "+menu" that
-	// gamemodes/base/gamemode/cl_spawnmenu.lua:10 registers would then call
-	// hook.Run("OnSpawnMenuOpen") and land on an empty stub.
-	//
-	// PreGamemodeLoaded here precedes the selected gamemode's scripts. The
-	// OnGamemodeLoaded and PostGamemodeLoaded hooks run after script registration.
-	BEGIN_LUA_CALL_HOOK( "PreGamemodeLoaded" );
-	END_LUA_CALL_HOOK( 0, 0 );
-
 	if ( !bBaseLoaded )
 		luasrc_LoadGamemode( LUA_BASE_GAMEMODE );
 	if ( Q_strcmp( gamemode.GetString(), LUA_BASE_GAMEMODE ) != 0 )
 		luasrc_LoadGamemode( gamemode.GetString() );
-	luasrc_SetGamemode( gamemode.GetString() );
+	const bool gamemodeReady = luasrc_SetGamemode( gamemode.GetString() );
 
 	luasrc_LoadWeapons();
 	luasrc_LoadEntities();
@@ -2130,11 +2164,9 @@ void CHLClient::LevelInitPreEntity( char const* pMapName )
 	// has to be built after the whole loader sequence, not before it.
 	luasrc_RunEntsOnLoaded();
 
-	// Sandbox builds its menu here, after SWEPs have registered their tools.
-	BEGIN_LUA_CALL_HOOK( "OnGamemodeLoaded" );
-	END_LUA_CALL_HOOK( 0, 0 );
-	BEGIN_LUA_CALL_HOOK( "PostGamemodeLoaded" );
-	END_LUA_CALL_HOOK( 0, 0 );
+	extern void OPGM_InitializeGamemode( bool dispatchLoadHooks );
+	if ( gamemodeReady )
+		OPGM_InitializeGamemode( true );
 
 	BEGIN_LUA_CALL_HOOK( "LevelInitPreEntity" );
 		lua_pushstring( L, pMapName );
@@ -2251,8 +2283,20 @@ void CHLClient::ResetStringTablePointers()
 void CHLClient::LevelShutdown( void )
 {
 	// HACK: Bogus, but the logic is too complicated in the engine
-	if (!g_bLevelInitialized)
+	static bool s_bLevelShuttingDown = false;
+	if (!g_bLevelInitialized || s_bLevelShuttingDown)
 		return;
+
+	s_bLevelShuttingDown = true;
+
+#if defined( LUA_SDK )
+	if (g_bLuaInitialized)
+	{
+		// Lua still needs the live level to release entity-backed resources.
+		BEGIN_LUA_CALL_HOOK( "ShutDown" );
+		END_LUA_CALL_HOOK( 0, 0 );
+	}
+#endif
 
 	g_bLevelInitialized = false;
 	CancelTouchInput();
@@ -2341,6 +2385,7 @@ void CHLClient::LevelShutdown( void )
 	luasrc_shutdown();
 #endif
 
+	s_bLevelShuttingDown = false;
 }
 
 

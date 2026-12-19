@@ -1954,6 +1954,11 @@ const char *COM_GetModDirectory();
 // This renders the entire 3D view.
 void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatToDraw )
 {
+	OPGM_RenderViewWithID( view, nClearFlags, whatToDraw, VIEW_MAIN );
+}
+
+void CViewRender::OPGM_RenderViewWithID( const CViewSetup &view, int nClearFlags, int whatToDraw, view_id_t viewID )
+{
 	C_BaseAnimating::AutoAllowBoneAccess boneaccess( true, true );
 	VPROF( "CViewRender::RenderView" );
 	tmZone( TELEMETRY_LEVEL0, TMZF_NONE, "%s", __FUNCTION__ );
@@ -2058,8 +2063,7 @@ void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatT
 			}
 		}
 
-		// HL2SB GMod compat (2026-09-24): GM:RenderScene( origin, angles, fov ) -
-		// fired once per frame right before the world/entities are drawn, with a
+		// GM:RenderScene fires once per frame before drawing the world, with a
 		// live 3D context.  Returning true skips the default scene draw (the GMod
 		// contract its Stereoscopy post-processing effect relies on; the First
 		// Person Body addon only draws, so it never returns true).  Gated like
@@ -2075,6 +2079,13 @@ void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatT
 				&& s_nLastRenderSceneFrame != gpGlobals->framecount )
 			{
 				s_nLastRenderSceneFrame = gpGlobals->framecount;
+				C_BasePlayer *pLocalPlayer = C_BasePlayer::GetLocalPlayer();
+				C_BaseCombatWeapon *pWeapon = pLocalPlayer ? pLocalPlayer->GetActiveWeapon() : NULL;
+				if ( pWeapon && pWeapon->IsScripted() )
+				{
+					BEGIN_LUA_CALL_WEAPON_HOOK( "RenderScreen", pWeapon );
+					END_LUA_CALL_WEAPON_HOOK( 0, 0 );
+				}
 				BEGIN_LUA_CALL_HOOK( "RenderScene" );
 				lua_pushvector( L, view.origin );
 				lua_pushangle( L, view.angles );
@@ -2090,7 +2101,7 @@ void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatT
 		{
 			if ( !bSkipSceneDraw )
 			{
-				ViewDrawScene( bDrew3dSkybox, nSkyboxVisible, view, nClearFlags, VIEW_MAIN, whatToDraw & RENDERVIEW_DRAWVIEWMODEL );
+				ViewDrawScene( bDrew3dSkybox, nSkyboxVisible, view, nClearFlags, viewID, whatToDraw & RENDERVIEW_DRAWVIEWMODEL );
 			}
 		}
 		else

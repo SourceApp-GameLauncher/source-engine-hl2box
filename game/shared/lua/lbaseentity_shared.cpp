@@ -508,6 +508,13 @@ static bool LuaEntityPendingRemoval( CBaseEntity *pEntity )
   return false;
 }
 
+#ifndef CLIENT_DLL
+bool OPGM_IsLuaEntityPendingRemoval( CBaseEntity *pEntity )
+{
+  return pEntity != NULL && LuaEntityPendingRemoval( pEntity );
+}
+#endif
+
 static int CBaseEntity_Activate (lua_State *L) {
   CBaseEntity *pEntity = luaL_checkentity(L, 1);
   if ( !LuaEntityPendingRemoval( pEntity ) )
@@ -601,37 +608,11 @@ static int CBaseEntity_ApplyAbsVelocityImpulse (lua_State *L) {
   return 0;
 }
 
-/*
-** HL2SB: GMod's Entity:SetEyeTarget( pos )
-**   https://wiki.facepunch.com/gmod/Entity:SetEyeTarget
-** "Sets the position an entity's eyes look toward ... Set to 0,0,0 to disable the
-** override."  The player model editor calls it every frame
-** (garrysmod/gamemodes/sandbox/gamemode/editor_player.lua:352:
-**  mdl.Entity:SetEyeTarget( mdl:GetCamPos() )) so the preview's eyes follow the camera.
-**
-** WARNING: this engine has NO primitive behind it.  GMod added
-** CIKContext::SetEyeTarget to its own engine fork; the CIKContext this tree builds
-** against (public/bone_setup.h:268) has no such method, and the only "eye target"
-** members in the tree are the unrelated vehicle ones (m_vecLastEyeTarget in
-** c_vehicle_jeep.cpp).  A faithful version means writing the eye IK from scratch.
-**
-** So the binding exists, validates its argument like GMod does, and says once on the
-** console that it has no effect - GMod Lua keeps running instead of raising
-** "attempt to call a nil value", and developers can inspect the gap.
-*/
-static bool g_bHL2SBEyeTargetNoteShown = false;
-
 static int CBaseEntity_SetEyeTarget (lua_State *L) {
-  Vector vecTarget = luaL_checkvector(L, 2);
-
-  if ( hl2sb_dev_msgs.GetBool() && !g_bHL2SBEyeTargetNoteShown ) {
-    g_bHL2SBEyeTargetNoteShown = true;
-    Msg( "[HL2SB] Entity:SetEyeTarget( %f %f %f ) was accepted but does nothing: "
-         "CIKContext::SetEyeTarget does not exist in this engine (public/bone_setup.h), "
-         "so eyes will not follow the target.\n",
-         (float)vecTarget.x, (float)vecTarget.y, (float)vecTarget.z );
-  }
-
+  CBaseEntity *pEntity = luaL_checkentity( L, 1 );
+  CBaseAnimating *pAnimating = pEntity->GetBaseAnimating();
+  if ( pAnimating && !LuaEntityPendingRemoval( pEntity ) )
+    pAnimating->OPGM_SetEyeTarget( luaL_checkvector( L, 2 ) );
   return 0;
 }
 
@@ -992,8 +973,12 @@ static int CBaseEntity_StopLoopingSound (lua_State *L) {
   return 0;
 }
 
+#ifdef CLIENT_DLL
+bool OPGM_IsGeneratedSound( const char *pName );
+#endif
+
 static int CBaseEntity_EmitSound (lua_State *L) {
-  if (lua_isuserdata(L, 1) && lua_toentity(L, 1)) {
+  if (HL2SB_IsEntityUserdata(L, 1)) {
 	CBaseEntity *pSoundEnt = luaL_checkentity(L, 1);
 	const char *pszSoundName = luaL_checkstring(L, 2);
 	if ( !pszSoundName[0] )
@@ -1010,28 +995,17 @@ static int CBaseEntity_EmitSound (lua_State *L) {
 	bUsePredictionRules = bUsePredictionRules && prediction->InPrediction();
 #endif
 
-	// HL2SB GMod compat #0: Entity:EmitSound( name, soundLevel, pitch, volume, channel ).
-	//
-	// Arg 3 used to be read as a *soundTime* (the Team Sandbox signature) and
-	// nothing else was read at all.  GMod scripts pass GMod's arguments, and the
-	// engine turns a nonzero soundTime into SND_DELAY with
-	// `fDelay = soundtime - curtime` (engine/sv_main.cpp:1151, and the client
-	// mirrors it at cl_main.cpp:729) -- so weapon_nyangun's
-	//
-	//     self:EmitSound( "weapons/nyan/nya1.wav", 100, math.random( 60, 80 ) )
-	//
-	// asked for the sound to start at t=100 SECONDS, i.e. ~100 s after the map
-	// loaded, instead of playing it now at sound level 100 and the requested
-	// pitch.  Every EmitSound call site in this tree's Lua is 1-argument, so
-	// nothing depends on the old reading of arg 3.
-	//
-	// -1 means "not supplied": the sound script's value (or the engine default)
-	// is kept, which is exactly GMod's rule.
 	const int nSoundLevelArg = luaL_optint(L, 3, -1);
 	const int nPitchArg      = luaL_optint(L, 4, -1);
 	const float flVolumeArg  = (float)luaL_optnumber(L, 5, -1.0f);
 	const int nChannelArg    = luaL_optint(L, 6, -1);
-	const float flSoundTime  = 0.0f;
+	const int nFlags         = luaL_optint(L, 7, 0);
+	const int nDSP           = luaL_optint(L, 8, 0);
+	const bool bHasFilter = luaL_testudata( L, 9, "CRecipientFilter" ) ||
+	                        luaL_testudata( L, 9, "CPASFilter" );
+	lua_CRecipientFilter soundFilter;
+	if ( bHasFilter )
+		soundFilter.CopyFrom( luaL_checkrecipientfilter( L, 9 ) );
 
 #ifndef CLIENT_DLL
 	if ( pszSoundName[0] != '!' && pszSoundName[0] != '?' &&
@@ -1042,25 +1016,7 @@ static int CBaseEntity_EmitSound (lua_State *L) {
 	}
 #endif
 
-	// HL2SB GMod compat #2: emit exactly the way CBaseCombatWeapon::WeaponSound
-	// does.  A Lua SWEP runs its attack on the client during prediction *and* on
-	// the server, so plain EmitSound played every shot twice at the same
-	// timestamp (measured: identical t=6.780 for CLIENT and SERVER) and the
-	// second copy restarted the first -- rapid fire sounded like it kept losing
-	// shots.  Valve's own weapons attach prediction rules to the filter, which is
-	// what stops the networked copy from cutting off the predicted one.
-	//
-	// HL2SB GMod compat #3 -- the actual channel.  EmitSound() resolves a raw
-	// wave through the overload that builds a default EmitSound_t, whose
-	// m_nChannel is CHAN_AUTO (0).  CHAN_AUTO allocates a NEW channel for every
-	// call, so a Lua SWEP firing at its Delay (weapon_pist_weagon: 0.05s, i.e.
-	// 20 shots/second on both realms) piles up concurrent instances of the same
-	// wave until the client's sound limit starts refusing them -- that is the
-	// "rapid fire sometimes goes silent" symptom, and it is why the log shows
-	// sounds being dropped rather than mis-played.  Valve's weapons put a shot on
-	// CHAN_WEAPON, where a new shot REPLACES the previous one, so at most one
-	// instance of the shot exists.  Scripts that name their own channel keep it;
-	// anything that would fall back to CHAN_AUTO is pinned to CHAN_WEAPON.
+	// A predicted weapon uses prediction rules for its default recipient filter.
 	CSoundParameters params;
 	if ( CBaseEntity::GetParametersForSound( pszSoundName, params, NULL ) )
 	{
@@ -1069,27 +1025,22 @@ static int CBaseEntity_EmitSound (lua_State *L) {
 		emit.m_flVolume        = params.volume;
 		emit.m_SoundLevel      = params.soundlevel;
 		emit.m_nPitch          = params.pitch;
-		emit.m_nChannel        = ( params.channel != CHAN_AUTO ) ? params.channel : CHAN_WEAPON;
-		emit.m_flSoundTime     = flSoundTime;
+		emit.m_nChannel        = ( params.channel != CHAN_AUTO || !pWeapon ) ? params.channel : CHAN_WEAPON;
+		emit.m_nFlags          = nFlags;
+		emit.m_nSpecialDSP     = nDSP;
 
-		// HL2SB: GMod's explicit arguments win over the sound script's.
-		// HL2SB GMod parity (2026-09-29): levels 256-511 are GMod's
-		// "goldsrc compatibility attenuation" space (public/soundflags.h:99 -
-		// the wire format encodes them here, but this tree has no goldsrc
-		// attenuation curve), and a whole era of GMod scripts uses them as
-		// "just play it with normal falloff" (the Minecraft SWEP: EmitSound
-		// with level 510/511 for every block place AND break).  An unmappable
-		// explicit level behaves as if it were not supplied: script level or
-		// the NONE default - the observable GMod result (audible, normal
-		// falloff) without pretending to implement the goldsrc curves.
+		// Leave the default attenuation for unsupported compatibility levels.
 		if ( nSoundLevelArg >= 0 && nSoundLevelArg < 256 ) emit.m_SoundLevel = (soundlevel_t)nSoundLevelArg;
 		if ( nPitchArg >= 0 )      emit.m_nPitch = nPitchArg;
 		if ( flVolumeArg >= 0.0f ) emit.m_flVolume = flVolumeArg;
 		if ( nChannelArg >= 0 )    emit.m_nChannel = nChannelArg;
 
-		CPASAttenuationFilter soundFilter( pSoundSource, emit.m_SoundLevel );
-		if ( bUsePredictionRules )
-			soundFilter.UsePredictionRules();
+		if ( !bHasFilter )
+		{
+			soundFilter.CopyFrom( CPASAttenuationFilter( pSoundSource, emit.m_SoundLevel ) );
+			if ( bUsePredictionRules )
+				soundFilter.UsePredictionRules();
+		}
 		if ( hl2sb_dev_msgs.GetBool() && !Q_stricmp( pSoundEnt->GetClassname(), "gmod_tool" ) )
 		{
 			static int soundDiagnostics = 0;
@@ -1110,6 +1061,9 @@ static int CBaseEntity_EmitSound (lua_State *L) {
 		// line per distinct name makes that visible; a name with neither a
 		// slash nor a .wav extension has no business being a raw wave.
 		if ( pszSoundName[0] != '!' && pszSoundName[0] != '?' &&
+#ifdef CLIENT_DLL
+		     !OPGM_IsGeneratedSound( pszSoundName ) &&
+#endif
 		     V_stristr( pszSoundName, ".wav" ) == NULL &&
 		     V_stristr( pszSoundName, "/" ) == NULL &&
 		     V_stristr( pszSoundName, "\\" ) == NULL )
@@ -1128,9 +1082,10 @@ static int CBaseEntity_EmitSound (lua_State *L) {
 		// exactly as that overload had it, so only the channel changes.
 		EmitSound_t emit;
 		emit.m_pSoundName      = pszSoundName;
-		emit.m_flSoundTime     = flSoundTime;
 		emit.m_bWarnOnDirectWaveReference = true;
-		emit.m_nChannel        = CHAN_WEAPON;
+		emit.m_nChannel        = pWeapon ? CHAN_WEAPON : CHAN_AUTO;
+		emit.m_nFlags          = nFlags;
+		emit.m_nSpecialDSP     = nDSP;
 
 		// HL2SB: GMod's explicit arguments (see the top of this function).
 		// Same goldsrc-space rule as the script branch above: >=256 is ignored.
@@ -1139,14 +1094,17 @@ static int CBaseEntity_EmitSound (lua_State *L) {
 		if ( flVolumeArg >= 0.0f ) emit.m_flVolume = flVolumeArg;
 		if ( nChannelArg >= 0 )    emit.m_nChannel = nChannelArg;
 
-		CPASAttenuationFilter soundFilter( pSoundSource, pszSoundName );
-		if ( bUsePredictionRules )
-			soundFilter.UsePredictionRules();
+		if ( !bHasFilter )
+		{
+			soundFilter.CopyFrom( CPASAttenuationFilter( pSoundSource, emit.m_SoundLevel ) );
+			if ( bUsePredictionRules )
+				soundFilter.UsePredictionRules();
+		}
 		pSoundSource->EmitSound( soundFilter, nSoundSource, emit );
 	}
 	// GMod Entity:EmitSound does not return the duration. Avoid a redundant sound query.
 	return 0;
-  } else if (lua_isuserdata(L, 1) && dynamic_cast<CRecipientFilter *>((CRecipientFilter *)lua_touserdata(L, 1))) {
+  } else if (luaL_testudata(L, 1, "CRecipientFilter") || luaL_testudata(L, 1, "CPASFilter")) {
     switch(lua_type(L, 3)) {
       case LUA_TSTRING:
         {
@@ -2330,16 +2288,19 @@ static int CBaseEntity_SetEntity(lua_State *L)
   return 0;
 }
 
+#ifndef CLIENT_DLL
 static int CBaseEntity_SetPhysConstraintObjects(lua_State *L)
 {
   CBaseEntity *entity = luaL_checkentity(L, 1);
-#ifndef CLIENT_DLL
+  if (entity->IsMarkedForDeletion())
+    return 0;
+
   IPhysicsObject *first = luaL_checkphysicsobject(L, 2);
   IPhysicsObject *second = luaL_checkphysicsobject(L, 3);
   HL2SB_SetPhysConstraintObjects(entity, first, second);
-#endif
   return 0;
 }
+#endif
 
 static int CBaseEntity_StartMotionController(lua_State *L)
 {
@@ -2824,6 +2785,9 @@ static int CBaseEntity_StopSound (lua_State *L) {
     CBaseEntity::StopSound( pSoundSource->GetSoundSourceIndex(), CHAN_WEAPON, pszSound );
   }
   else if ( Q_stristr( pszSound, ".wav" ) || Q_stristr( pszSound, ".mp3" ) ||
+#ifdef CLIENT_DLL
+    OPGM_IsGeneratedSound( pszSound ) ||
+#endif
     Q_stristr( pszSound, ".ogg" ) || pszSound[0] == '!' )
   {
     // Raw sounds have no script entry to identify the channel they played on.
@@ -7573,6 +7537,7 @@ static int CBaseEntity_SetDSP (lua_State *L) {
 
 #ifndef CLIENT_DLL
 extern void HL2SB_SetScriptedUseCaps( CBaseScripted *entity, int caps );
+extern bool OPGM_SetNextBotUseCaps( CBaseEntity *entity, int caps );
 static int CBaseEntity_SetUseType (lua_State *L) {
   CBaseEntity *pEntity = luaL_checkentity(L, 1);
   const int type = (int)luaL_checknumber(L, 2);
@@ -7583,7 +7548,7 @@ static int CBaseEntity_SetUseType (lua_State *L) {
   else if ( type == 3 ) caps = FCAP_IMPULSE_USE;
   if ( pScripted )
     HL2SB_SetScriptedUseCaps( pScripted, caps );
-  else
+  else if ( !OPGM_SetNextBotUseCaps( pEntity, caps ) )
     LuaNPCSetUseCaps( pEntity, caps );
   return 0;
 }
@@ -9176,7 +9141,9 @@ static const luaL_Reg CBaseEntitymeta[] = {
   {"AddToMotionController", CBaseEntity_AddToMotionController},
   {"RemoveFromMotionController", CBaseEntity_RemoveFromMotionController},
   {"SetEntity", CBaseEntity_SetEntity},
+#ifndef CLIENT_DLL
   {"SetPhysConstraintObjects", CBaseEntity_SetPhysConstraintObjects},
+#endif
   {"GetRenderColor", CBaseEntity_GetRenderColor},
   // HL2SB GMod compat: GMod's spellings of the same idea (a Color rather than a
   // normalised Vector), plus a material name that has no engine-side override.
@@ -9539,18 +9506,6 @@ static const luaL_Reg CBaseEntitymeta[] = {
   {"SetNetworkedNumber", CBaseEntity_SetNetworkedNumber},
   {"SetNWVarProxy", OPGM_EntitySetNWVarProxy},
   {"SetNetworkedVarProxy", OPGM_EntitySetNWVarProxy},
-  /* HL2SB: GMod's Entity:SetEyeTarget( pos ), accepted but inert - see the long note
-  ** above CBaseEntity_SetEyeTarget().  It used to live in CBaseEntity_funcs (i.e. it was
-  ** published as a GLOBAL, which is not what GMod has), so the method every GMod script
-  ** and GMod's own player model selector call -- ent:SetEyeTarget( pos ) -- was nil:
-  **
-  **     lua/game/client/hl2sb_playermodel_gmod.lua:569:
-  **     attempt to call a nil value (method 'SetEyeTarget')
-  **
-  ** That error is inside DModelPanel's LayoutEntity, which its Paint calls BEFORE the 3D
-  ** push, so the whole preview stayed black and the console filled up once per frame
-  ** (2026-09-17).  The binding is a method (it reads its argument from index 2), so it
-  ** belongs here. */
   {"SetEyeTarget", CBaseEntity_SetEyeTarget},
   // HL2SB (2026-09-21): GMod's Entity:StopParticles -- shared realm.  On the
   // server it broadcasts the "ParticleEffectStop" TE (see particle_parse.cpp),
@@ -9585,8 +9540,17 @@ static int luasrc_CreateEntityByName (lua_State *L) {
 // HL2SB GMod SWEP compat: expose an `ents` library with Create / GetByIndex so
 // GMod scripts calling ents.Create("class") / ents.GetByIndex(i) work.  Create
 // maps to CreateEntityByName; GetByIndex maps to CBaseEntity::Instance.
+#ifndef CLIENT_DLL
+bool OPGM_RegisterRuntimeNextBot( lua_State *L, const char *pszClassName );
+#endif
+
 static bool HL2SB_EnsureScriptedEntityFactory( lua_State *L, const char *pszClassName )
 {
+#ifndef CLIENT_DLL
+  if ( EntityFactoryDictionary()->FindFactory( pszClassName ) || OPGM_RegisterRuntimeNextBot( L, pszClassName ) )
+    return true;
+#endif
+
   const int top = lua_gettop( L );
   lua_getglobal( L, "scripted_ents" );
   if ( !lua_istable( L, -1 ) ) { lua_settop( L, top ); return false; }
@@ -9794,10 +9758,6 @@ static const luaL_Reg CBaseEntity_funcs[] = {
   // connected player through the same transport as SendLua; client realm
   // is a no-op (see the function above).
   {"BroadcastLua", luasrc_BroadcastLua},
-  /* SetEyeTarget used to be here.  It is an Entity METHOD in GMod
-  ** (https://wiki.facepunch.com/gmod/Entity:SetEyeTarget), not a global, and as a global
-  ** it could never answer `ent:SetEyeTarget( pos )` - it now lives in CBaseEntitymeta
-  ** above, with the story in the comment there. */
   {NULL, NULL}
 };
 

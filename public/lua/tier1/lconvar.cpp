@@ -43,8 +43,8 @@ LUA_API lua_ConCommand *lua_toconcommand (lua_State *L, int idx) {
 
 
 LUA_API lua_ConVar *lua_toconvar (lua_State *L, int idx) {
-  lua_ConVar **ppConVar = (lua_ConVar **)lua_touserdata(L, idx);
-  return *ppConVar;
+  lua_ConVar **ppConVar = (lua_ConVar **)luaL_testudata(L, idx, "ConVar");
+  return ppConVar ? *ppConVar : NULL;
 }
 
 
@@ -86,6 +86,8 @@ LUALIB_API lua_ConCommand *luaL_checkconcommand (lua_State *L, int narg) {
 
 LUALIB_API lua_ConVar *luaL_checkconvar (lua_State *L, int narg) {
   lua_ConVar **d = (lua_ConVar **)luaL_checkudata(L, narg, "ConVar");
+  if (!*d)
+    luaL_argerror(L, narg, "Tried to use a NULL ConVar!");
   return *d;
 }
 
@@ -119,154 +121,71 @@ static CUtlDict< ConCommand*, unsigned short > m_GameUIConCommandDatabase;
 #endif
 static CUtlDict< ConCommand*, unsigned short > m_ConCommandDatabase;
 
-// HL2SB: the two helpers below make Lua concommands speak GMod.
-//
-// GMod's engine calls concommand.Run( ply, cmd, arguments, argumentsStr ) with
-// `arguments` a TABLE of everything after the command name (arguments[1] is the
-// first argument) and argumentsStr the raw tail.  HL2SB only called
-// Dispatch( ply, cmd, argString ), i.e. the raw string sat in the arguments
-// slot, so every GMod-style callback that indexes arguments[1] silently did
-// nothing:
-//
-//     lua/autorun/server/hl2sb_spawn_undo.lua  concommand.Add( "hl2sb_spawnprop", ... )
-//         if ( args == nil or args[ 1 ] == nil ... ) then Dbg( "hl2sb_spawnprop <model>" ) end
-//     lua/includes/modules/undo.lua            "gmod_undonum" -> tonumber( args[ 1 ] )
-//     lua/includes/modules/cleanup.lua         args[ 1 ] (the filter name)
-//
-// All three just printed usage and returned.  The engine now asks for Run first
-// and falls back to Dispatch (old signature) when a Lua state only defines that
-// one, so an older lua/ tree keeps working with a newer client.dll.
-static void lua_pushcommandarguments (lua_State *L, const CCommand& args) {
-  lua_newtable(L);
-  // arguments[1..n] -- NOT args[0], the command name is passed separately.
-  for (int i = 1; i < args.ArgC(); ++i) {
-    lua_pushstring(L, args.Arg(i));
-    lua_rawseti(L, -2, i);
+// Use the original concommand module's one-based arguments array.
+static void lua_pushcommandarguments( lua_State *state, const CCommand &args )
+{
+  lua_createtable( state, args.ArgC() > 0 ? args.ArgC() - 1 : 0, 0 );
+  for ( int i = 1; i < args.ArgC(); ++i )
+  {
+    lua_pushstring( state, args.Arg( i ) );
+    lua_rawseti( state, -2, i );
   }
 }
 
-// Leaves exactly one value on the stack: the dispatcher function to call, or
-// nothing (returns false) when the Lua state has no usable concommand library.
-// bRunMode reports which calling convention that function expects.
-static bool lua_pushconcommanddispatcher (lua_State *L) {
-  lua_getglobal(L, "concommand");              // [concommand]
-  if (!lua_istable(L, -1)) {
-    lua_pop(L, 1);
-    return false;
-  }
+static void OPGM_DispatchLuaConCommand( lua_State *state, CBasePlayer *player,
+    const CCommand &args )
+{
+  // Dispatch can reenter Lua through the engine console.
+  if ( !state || !lua_checkstack( state, 12 ) )
+    return;
 
-  lua_getfield(L, -1, "Run");                  // [concommand, Run]
-  bool bIsFunction = lua_isfunction(L, -1) != 0;
-  lua_remove(L, -2);                           // [Run]
-  if (!bIsFunction) {
-    lua_pop(L, 1);
-    return false;
+  const int top = lua_gettop( state );
+  lua_getglobal( state, "concommand" );
+  if ( lua_istable( state, -1 ) )
+  {
+    lua_getfield( state, -1, "Run" );
+    lua_remove( state, -2 );
+    if ( lua_isfunction( state, -1 ) )
+    {
+#ifdef CLIENT_DLL
+      if ( state == LGameUI )
+        lua_pushnil( state );
+      else
+#endif
+        lua_pushplayer( state, player );
+      lua_pushstring( state, args.Arg( 0 ) );
+      lua_pushcommandarguments( state, args );
+      lua_pushstring( state, args.ArgS() );
+      // The stock Lua dispatcher owns unknown-command reporting.
+      luasrc_pcall( state, 4, 0, 0 );
+    }
   }
-
-  return true;
+  lua_settop( state, top );
 }
 
 #ifdef CLIENT_DLL
-// Andrew; ugh.
-void CC_GameUIConCommand( const CCommand& args )
+void CC_GameUIConCommand( const CCommand &args )
 {
-	C_BasePlayer *pPlayer = C_BasePlayer::GetLocalPlayer();
-	const char *pCmd = args[0];
-
-	// Is the client spawned yet?
-	// if ( !pPlayer )
-	// 	return;
-
-	MDLCACHE_CRITICAL_SECTION();
-
-	// HL2SB (2026-09-24): this dispatch can re-enter a state that is already
-	// executing Lua (a menu button's DoClick runs an engine command that lands
-	// right back here).  The running C frame only reserved LUA_MINSTACK slots,
-	// so the six pushes below overflowed ci->top and tripped the api-check
-	// trap -- every Lua-driven menu item crashed.  Reserve space explicitly,
-	// as the C API contract requires.
-	lua_checkstack( LGameUI, 12 );
-
-	if ( lua_pushconcommanddispatcher( LGameUI ) )
-	{
-		lua_pushplayer( LGameUI, pPlayer );
-		lua_pushstring( LGameUI, pCmd );
-		lua_pushcommandarguments( LGameUI, args );
-		lua_pushstring( LGameUI, args.ArgS() );
-		luasrc_pcall( LGameUI, 4, 1, 0 );
-		if ( lua_isboolean( LGameUI, -1 ) )
-		{
-			bool res = (bool)luaL_checkboolean( LGameUI, -1 );
-			lua_pop( LGameUI, 1 );
-			if ( !res )
-			{
-			}
-		}
-		else
-		{
-			lua_pop( LGameUI, 1 );
-		}
-	}
+  MDLCACHE_CRITICAL_SECTION();
+  OPGM_DispatchLuaConCommand( LGameUI, NULL, args );
 }
 #endif
 
-void CC_ConCommand( const CCommand& args )
+void CC_ConCommand( const CCommand &args )
 {
+  MDLCACHE_CRITICAL_SECTION();
 #ifdef CLIENT_DLL
-	C_BasePlayer *pPlayer = C_BasePlayer::GetLocalPlayer();
+  OPGM_DispatchLuaConCommand( L, C_BasePlayer::GetLocalPlayer(), args );
 #else
-	CBasePlayer* pPlayer = UTIL_GetCommandClient();
+  OPGM_DispatchLuaConCommand( L, UTIL_GetCommandClient(), args );
 #endif
-	const char *pCmd = args[0];
-
-	// Is the client spawned yet?
-	// if ( !pPlayer )
-	// 	return;
-
-	MDLCACHE_CRITICAL_SECTION();
-
-	// HL2SB (2026-09-24): same re-entrancy guard as CC_GameUIConCommand above.
-	lua_checkstack( L, 12 );
-
-	if ( lua_pushconcommanddispatcher( L ) )
-	{
-		lua_pushplayer( L, pPlayer );
-		lua_pushstring( L, pCmd );
-		lua_pushcommandarguments( L, args );
-		lua_pushstring( L, args.ArgS() );
-		luasrc_pcall( L, 4, 1, 0 );
-		if ( lua_isboolean( L, -1 ) )
-		{
-			bool res = (bool)luaL_checkboolean( L, -1 );
-			lua_pop( L, 1 );
-			if ( !res )
-			{
-#ifndef CLIENT_DLL
-				if ( Q_strlen( pCmd ) > 128 )
-				{
-					ClientPrint( pPlayer, HUD_PRINTCONSOLE, "Console command too long.\n" );
-				}
-				else
-				{
-					// tell the user they entered an unknown command
-					ClientPrint( pPlayer, HUD_PRINTCONSOLE, UTIL_VarArgs( "Unknown command: %s\n", pCmd ) );
-				}
-#endif
-			}
-		}
-		else
-		{
-			lua_pop( L, 1 );
-		}
-	}
 }
 
 static int HL2SB_CompleteLuaCommand( lua_State *state, const char *partial,
     char commands[ COMMAND_COMPLETION_MAXITEMS ][ COMMAND_COMPLETION_ITEM_LENGTH ] )
 {
-  if ( !state || !partial )
+  if ( !state || !partial || !lua_checkstack( state, 12 ) )
     return 0;
-  lua_checkstack( state, 12 );
   const int top = lua_gettop( state );
   lua_getglobal( state, "concommand" );
   if ( !lua_istable( state, -1 ) )
@@ -296,7 +215,8 @@ static int HL2SB_CompleteLuaCommand( lua_State *state, const char *partial,
   if ( luasrc_pcall( state, 3, 1, 0 ) == 0 && lua_istable( state, -1 ) )
   {
     // This engine's completion buffer uses its own fixed ABI dimensions.
-    for ( int i = 1; i <= COMMAND_COMPLETION_MAXITEMS; ++i )
+    const int maxSuggestions = MIN( COMMAND_COMPLETION_MAXITEMS, 63 );
+    for ( int i = 1; i <= maxSuggestions; ++i )
     {
       lua_rawgeti( state, -1, i );
       const char *suggestion = lua_tostring( state, -1 );
@@ -394,14 +314,23 @@ static int luasrc_ConCommand (lua_State *L) {
 #ifdef CLIENT_DLL
   }
 #endif
+  char *ownedName = strdup( pName );
+  char *ownedHelp = strdup( pHelp );
+  if ( !ownedName || !ownedHelp )
+  {
+    free( ownedName );
+    free( ownedHelp );
+    lua_pushnil( L );
+    return 1;
+  }
   ConCommand *pConCommand;
 #ifdef CLIENT_DLL
   if (bIsGameUI)
-    pConCommand = new ConCommand(strdup(pName), CC_GameUIConCommand, strdup(pHelp), requestedFlags, CC_GameUIConCommandCompletion);
+    pConCommand = new ConCommand(ownedName, CC_GameUIConCommand, ownedHelp, requestedFlags, CC_GameUIConCommandCompletion);
   else
-    pConCommand = new ConCommand(strdup(pName), CC_ConCommand, strdup(pHelp), requestedFlags | FCVAR_CLIENTDLL | FCVAR_CLIENTCMD_CAN_EXECUTE | FCVAR_SERVER_CAN_EXECUTE, CC_ConCommandCompletion);
+    pConCommand = new ConCommand(ownedName, CC_ConCommand, ownedHelp, requestedFlags | FCVAR_CLIENTDLL | FCVAR_CLIENTCMD_CAN_EXECUTE | FCVAR_SERVER_CAN_EXECUTE, CC_ConCommandCompletion);
 #else
-    pConCommand = new ConCommand(strdup(pName), CC_ConCommand, strdup(pHelp), requestedFlags | FCVAR_GAMEDLL | FCVAR_CLIENTCMD_CAN_EXECUTE, CC_ConCommandCompletion);
+    pConCommand = new ConCommand(ownedName, CC_ConCommand, ownedHelp, requestedFlags | FCVAR_GAMEDLL | FCVAR_CLIENTCMD_CAN_EXECUTE, CC_ConCommandCompletion);
 #endif
 
 #ifdef CLIENT_DLL
@@ -419,6 +348,8 @@ static int luasrc_ConCommand (lua_State *L) {
   return 1;
 }
 
+extern int lua_IsConCommandBlocked (lua_State *L);
+
 // The original concommand module owns callbacks; native code only registers the name.
 static int luasrc_AddConsoleCommand( lua_State *state )
 {
@@ -427,23 +358,14 @@ static int luasrc_AddConsoleCommand( lua_State *state )
     if ( *p == ';' || *p < '!' )
       return luaL_error( state, "AddConsoleCommand: Invalid command name! (%s)", name );
 
-  // Use the same native command policy as the command execution entry point.
-  const int top = lua_gettop( state );
-  lua_getglobal( state, "IsConCommandBlocked" );
-  if ( lua_isfunction( state, -1 ) )
+  lua_IsConCommandBlocked( state );
+  const bool blocked = lua_toboolean( state, -1 ) != 0;
+  lua_pop( state, 1 );
+  if ( blocked && Q_stricmp( name, "lua_cookieclear" ) )
   {
-    lua_pushstring( state, name );
-    lua_call( state, 1, 1 );
-    const bool blocked = lua_toboolean( state, -1 ) != 0;
-    lua_settop( state, top );
-    if ( blocked && Q_stricmp( name, "lua_cookieclear" ) )
-    {
-      Warning( "AddConsoleCommand: Command name is blocked! (%s)\n", name );
-      return 0;
-    }
+    Warning( "AddConsoleCommand: Command name is blocked! (%s)\n", name );
+    return 0;
   }
-  else
-    lua_settop( state, top );
 
   if ( cvar->FindCommand( name ) )
     return 0;
@@ -452,14 +374,24 @@ static int luasrc_AddConsoleCommand( lua_State *state )
   return 0;
 }
 
+static void OPGM_DestroyLuaConCommand( ConCommand *command )
+{
+  // Only Lua-owned commands are in these databases. ConCommand borrows both strings.
+  const char *name = command->GetName();
+  const char *help = command->GetHelpText();
+  cvar->UnregisterConCommand( command );
+  delete command;
+  free( const_cast<char *>( name ) );
+  free( const_cast<char *>( help ) );
+}
+
 #ifdef CLIENT_DLL
 void ResetGameUIConCommandDatabase( void )
 {
 	for ( int i=m_GameUIConCommandDatabase.First(); i != m_GameUIConCommandDatabase.InvalidIndex(); i=m_GameUIConCommandDatabase.Next( i ) )
 	{
 		ConCommand *pConCommand = m_GameUIConCommandDatabase[ i ];
-		cvar->UnregisterConCommand(pConCommand);
-		delete pConCommand;
+		OPGM_DestroyLuaConCommand( pConCommand );
 	}
 	m_GameUIConCommandDatabase.RemoveAll();
 }
@@ -470,8 +402,7 @@ void ResetConCommandDatabase( void )
 	for ( int i=m_ConCommandDatabase.First(); i != m_ConCommandDatabase.InvalidIndex(); i=m_ConCommandDatabase.Next( i ) )
 	{
 		ConCommand *pConCommand = m_ConCommandDatabase[ i ];
-		cvar->UnregisterConCommand(pConCommand);
-		delete pConCommand;
+		OPGM_DestroyLuaConCommand( pConCommand );
 	}
 	m_ConCommandDatabase.RemoveAll();
 }
@@ -500,8 +431,10 @@ LUALIB_API int luaopen_ConCommand (lua_State *L) {
 }
 
 
+static lua_ConVar *OPGM_CheckWritableConVar(lua_State *L);
+
 static int ConVar_AddFlags (lua_State *L) {
-  luaL_checkconvar(L, 1)->AddFlags(luaL_checkint(L, 2));
+  OPGM_CheckWritableConVar(L)->AddFlags(luaL_checkint(L, 2));
   return 0;
 }
 
@@ -513,6 +446,11 @@ static int ConVar_GetBool (lua_State *L) {
 
 static int ConVar_GetDefault (lua_State *L) {
   lua_pushstring(L, luaL_checkconvar(L, 1)->GetDefault());
+  return 1;
+}
+
+static int ConVar_GetFlags (lua_State *L) {
+  lua_pushnumber(L, luaL_checkconvar(L, 1)->GetFlags());
   return 1;
 }
 
@@ -535,16 +473,18 @@ static int ConVar_GetInt (lua_State *L) {
 
 static int ConVar_GetMax (lua_State *L) {
   float maxVal;
-  lua_pushboolean(L, luaL_checkconvar(L, 1)->GetMax(maxVal));
+  if (!luaL_checkconvar(L, 1)->GetMax(maxVal))
+    return 0;
   lua_pushnumber(L, maxVal);
-  return 2;
+  return 1;
 }
 
 static int ConVar_GetMin (lua_State *L) {
   float minVal;
-  lua_pushboolean(L, luaL_checkconvar(L, 1)->GetMin(minVal));
+  if (!luaL_checkconvar(L, 1)->GetMin(minVal))
+    return 0;
   lua_pushnumber(L, minVal);
-  return 2;
+  return 1;
 }
 
 static int ConVar_GetName (lua_State *L) {
@@ -573,36 +513,36 @@ static int ConVar_IsRegistered (lua_State *L) {
   return 1;
 }
 
-// HL2SB (2026-09-24): GMod's global IsValid() tests `object.IsValid != nil`
-// before calling it -- without this entry GetConVar_Internal's
-// IsValid(consoleVariable) check rejected EVERY convar and GetConVar()
-// returned nil for all of them (halo_draw/halo_debug invisible, and every
-// script that trusted GetConVar silently ran on nil).
+// Retain the legacy method for addons that test ConVar handles explicitly.
 static int ConVar_IsValid (lua_State *L) {
-  lua_pushboolean(L, 1);
+  lua_pushboolean(L, lua_toconvar(L, 1) != NULL);
   return 1;
 }
 
 static int ConVar_Revert (lua_State *L) {
-  luaL_checkconvar(L, 1)->Revert();
+  OPGM_CheckWritableConVar(L)->Revert();
   return 0;
 }
 
 static int ConVar_SetValue (lua_State *L) {
+  lua_ConVar *variable = OPGM_CheckWritableConVar(L);
   switch(lua_type(L, 2)) {
 	case LUA_TNUMBER:
-	  luaL_checkconvar(L, 1)->SetValue((float)luaL_checknumber(L, 2));
+	  variable->SetValue((float)luaL_checknumber(L, 2));
 	  break;
 	case LUA_TSTRING:
 	default:
-	  luaL_checkconvar(L, 1)->SetValue(luaL_checkstring(L, 2));
+	  variable->SetValue(luaL_checkstring(L, 2));
 	  break;
   }
   return 0;
 }
 
 static int ConVar___tostring (lua_State *L) {
-  lua_pushfstring(L, "ConVar: \"%s\" = \"%s\"", luaL_checkconvar(L, 1)->GetName(), luaL_checkconvar(L, 1)->GetString());
+  lua_ConVar *variable = lua_toconvar(L, 1);
+  char description[512];
+  V_snprintf(description, sizeof(description), "ConVar [%s]", variable ? variable->GetName() : "NULL");
+  lua_pushstring(L, description);
   return 1;
 }
 
@@ -610,22 +550,26 @@ static int ConVar___tostring (lua_State *L) {
 // (only the polymorphic SetValue was bound). These are what the Derma ConVar binding
 // (Panel:SetConVar) uses to write a control's value back to the console variable.
 static int ConVar_SetString (lua_State *L) {
-  luaL_checkconvar(L, 1)->SetValue( lua_tostring(L, 2) );
+  OPGM_CheckWritableConVar(L)->SetValue(luaL_checkstring(L, 2));
   return 0;
 }
 
 static int ConVar_SetFloat (lua_State *L) {
-  luaL_checkconvar(L, 1)->SetValue( (float)luaL_checknumber(L, 2) );
+  OPGM_CheckWritableConVar(L)->SetValue((float)luaL_checknumber(L, 2));
   return 0;
 }
 
 static int ConVar_SetInt (lua_State *L) {
-  luaL_checkconvar(L, 1)->SetValue( (int)luaL_checkinteger(L, 2) );
+  lua_ConVar *variable = OPGM_CheckWritableConVar(L);
+  const lua_Number value = luaL_checknumber(L, 2);
+  const int converted = value > -2147483649.0 && value < 2147483648.0
+    ? static_cast<int>(value) : (-2147483647 - 1);
+  variable->SetValue(converted);
   return 0;
 }
 
 static int ConVar_SetBool (lua_State *L) {
-  luaL_checkconvar(L, 1)->SetValue( luaL_checkboolean(L, 2) );
+  OPGM_CheckWritableConVar(L)->SetValue(lua_toboolean(L, 2));
   return 0;
 }
 
@@ -634,6 +578,7 @@ static const luaL_Reg ConVarmeta[] = {
   {"AddFlags", ConVar_AddFlags},
   {"GetBool", ConVar_GetBool},
   {"GetDefault", ConVar_GetDefault},
+  {"GetFlags", ConVar_GetFlags},
   {"GetFloat", ConVar_GetFloat},
   {"GetHelpText", ConVar_GetHelpText},
   {"GetInt", ConVar_GetInt},
@@ -687,7 +632,41 @@ static CUtlDict< ConVar*, unsigned short > m_ConVarDatabase;
 static constexpr int kLuaClientFlag = 1 << 26;
 #ifdef CLIENT_DLL
 static CUtlDict< ConVar*, unsigned short > m_GameUIConVarDatabase;
+#endif
 
+static bool OPGM_IsLuaConVar(const ConVar *variable)
+{
+  const char *name = variable->GetName();
+  const unsigned short index = m_ConVarDatabase.Find(name);
+  if (index != m_ConVarDatabase.InvalidIndex() && m_ConVarDatabase[index] == variable)
+    return true;
+#ifdef CLIENT_DLL
+  const unsigned short menuIndex = m_GameUIConVarDatabase.Find(name);
+  if (menuIndex != m_GameUIConVarDatabase.InvalidIndex() && m_GameUIConVarDatabase[menuIndex] == variable)
+    return true;
+#endif
+  return false;
+}
+
+static bool OPGM_IsVisibleConVar(const ConVar *variable)
+{
+  return variable && (!variable->IsFlagSet(FCVAR_HIDDEN | FCVAR_DEVELOPMENTONLY | FCVAR_UNREGISTERED)
+                      || OPGM_IsLuaConVar(variable));
+}
+
+static lua_ConVar *OPGM_CheckWritableConVar(lua_State *L)
+{
+  lua_ConVar *variable = luaL_checkconvar(L, 1);
+#ifdef CLIENT_DLL
+  if (variable->IsFlagSet(FCVAR_REPLICATED))
+    luaL_argerror(L, 1, "attempted to modify replicated ConVar from client");
+#endif
+  if (!OPGM_IsLuaConVar(variable))
+    luaL_argerror(L, 1, "attempted to modify ConVar not created by Lua");
+  return variable;
+}
+
+#ifdef CLIENT_DLL
 static const char kClientConVarArchive[] = "cfg/client.vdf";
 static const char kClientConVarArchiveTemp[] = "cfg/client.vdf.tmp";
 static const char kClientConVarArchivePathID[] = "DEFAULT_WRITE_PATH";
@@ -1017,13 +996,13 @@ static int luasrc_GetConVar_Internal (lua_State *L) {
   unsigned short cached = m_ConVarLookupCache.Find( pName );
   if ( cached != m_ConVarLookupCache.InvalidIndex() )
   {
-    if ( m_ConVarLookupCache[ cached ] )
+    ConVar *variable = m_ConVarLookupCache[cached];
+    if (OPGM_IsVisibleConVar(variable))
     {
-      lua_pushconvar(L, m_ConVarLookupCache[ cached ] );
+      lua_pushconvar(L, variable);
       return 1;
     }
-    lua_pushnil(L);
-    return 1;
+    return 0;
   }
 
   unsigned short lookup = m_ConVarDatabase.Find( pName );
@@ -1035,14 +1014,9 @@ static int luasrc_GetConVar_Internal (lua_State *L) {
   }
 
   ConVar *pConVar = cvar->FindVar( pName );
-  if ( !pConVar )
-  {
-    m_ConVarLookupCache.Insert( pName, NULL );
-    lua_pushnil(L);
-    return 1;
-  }
-
   m_ConVarLookupCache.Insert( pName, pConVar );
+  if (!OPGM_IsVisibleConVar(pConVar))
+    return 0;
   lua_pushconvar(L, pConVar);
   return 1;
 }
@@ -1087,8 +1061,6 @@ void ResetGameUIConVarDatabase( void )
     m_GameUIConVarDatabase.RemoveAll();
 }
 #endif
-
-extern int lua_IsConCommandBlocked (lua_State *L);
 
 static int HL2SB_ConVarFlagValue (lua_State *L, int index) {
   const float value = (float)lua_tonumber(L, index);
@@ -1144,9 +1116,7 @@ static int luasrc_CreateConVar (lua_State *L) {
 
   ConVar *existing = cvar->FindVar(name);
   if ( existing ) {
-    const int luaOwned = (1 << 26) | (1 << 27);
-    if ( existing->IsFlagSet(FCVAR_HIDDEN | FCVAR_DEVELOPMENTONLY | FCVAR_UNREGISTERED) &&
-         !existing->IsFlagSet(luaOwned) )
+    if (!OPGM_IsVisibleConVar(existing))
       return 0;
 #ifdef CLIENT_DLL
     HL2SB_RetainMenuConVar( L, name );
@@ -1199,9 +1169,7 @@ static int luasrc_ConVarExists (lua_State *L) {
     return 1;
   }
   ConVar *var = cvar->FindVar(name);
-  const int luaFlags = (1 << 26) | (1 << 27);
-  const bool visible = var && (!(var->IsFlagSet(FCVAR_DEVELOPMENTONLY | FCVAR_HIDDEN | FCVAR_UNREGISTERED)) || var->IsFlagSet(luaFlags));
-  lua_pushboolean(L, visible);
+  lua_pushboolean(L, OPGM_IsVisibleConVar(var));
   return 1;
 }
 

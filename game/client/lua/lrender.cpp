@@ -31,6 +31,7 @@ extern int HL2SB_LuaSetDOFMode( lua_State *state );
 #include <renderparm.h>
 #include <view.h>
 #include "viewrender.h"
+#include "ivieweffects.h"
 #include <litexture.h>
 #include <shaderapi/ishaderapi.h>
 #include <utlstack.h>
@@ -127,11 +128,22 @@ LUA_BINDING_END()
 // Minifaction and magnification filter stacks
 static CUtlStack<int> s_TextureFilterMin;
 static CUtlStack<int> s_TextureFilterMag;
-struct HL2SBRenderTargetState {
-    int depthAlpha;
-    bool iconAlpha;
-};
-static CUtlStack<HL2SBRenderTargetState> s_RenderTargetDepthAlpha;
+static int s_nOPGMLuaRenderTargetDepth = 0;
+
+void OPGM_RecoverLuaRenderTargets()
+{
+    if ( s_nOPGMLuaRenderTargetDepth == 0 )
+        return;
+
+    CMatRenderContextPtr context( materials );
+    while ( s_nOPGMLuaRenderTargetDepth > 0 )
+    {
+        context->Flush( false );
+        context->PopRenderTargetAndViewport();
+        --s_nOPGMLuaRenderTargetDepth;
+    }
+    Warning( "Warning! Detected missing render.PopRenderTarget call!\n" );
+}
 
 // HL2SB: last material bound by render.SetMaterial, so DrawBeam can pass it
 // explicitly to CBeamSegDraw::Start (relying on the bound-material path made
@@ -776,12 +788,38 @@ LUA_BINDING_BEGIN( Renders, SupportsPixelShaders_2_0, "library", "Queries pixel 
 }
 LUA_BINDING_END()
 
+static bool HL2SB_TryRenderInteger( double number, int &result );
+static int HL2SB_CheckRenderInteger( lua_State *L, int index );
+
+static ITexture *OPGM_GetNamedLuaRenderTarget( const char *name, int width, int height,
+    RenderTargetSizeMode_t sizeMode, ImageFormat format, MaterialRenderTargetDepth_t depthMode,
+    unsigned int textureFlags, unsigned int targetFlags )
+{
+    if ( !name[0] )
+        return NULL;
+
+    // The engine allocation entry point can replace a loaded texture in-place.
+    // The Lua factories reuse a previously created render target by name.
+    if ( materials->IsTextureLoaded( name ) )
+    {
+        ITexture *existing = materials->FindTexture( name, TEXTURE_GROUP_RENDER_TARGET, false );
+        return existing && !existing->IsError() && existing->IsRenderTarget() ? existing : NULL;
+    }
+
+    if ( ( sizeMode == RT_SIZE_NO_CHANGE && ( width <= 0 || height <= 0 ) ) ||
+         ( textureFlags & ( TEXTUREFLAGS_PROCEDURAL | TEXTUREFLAGS_ENVMAP ) ) )
+        return NULL;
+
+    return materials->CreateNamedRenderTargetTextureEx( name, width, height, sizeMode,
+        format, depthMode, textureFlags, targetFlags );
+}
+
 static int luasrc_GetRenderTarget( lua_State *L )
 {
     const char *name = luaL_checkstring( L, 1 );
-    const int width = (int)luaL_checknumber( L, 2 );
-    const int height = (int)luaL_checknumber( L, 3 );
-    ITexture *texture = materials->CreateNamedRenderTargetTextureEx(
+    const int width = HL2SB_CheckRenderInteger( L, 2 );
+    const int height = HL2SB_CheckRenderInteger( L, 3 );
+    ITexture *texture = OPGM_GetNamedLuaRenderTarget(
         name, width, height, RT_SIZE_NO_CHANGE, materials->GetBackBufferFormat(),
         MATERIAL_RT_DEPTH_SEPARATE, TEXTUREFLAGS_TRILINEAR | TEXTUREFLAGS_NOMIP, 0 );
     if ( !texture || texture->IsError() ) return 0;
@@ -792,18 +830,17 @@ static int luasrc_GetRenderTarget( lua_State *L )
 static int luasrc_GetRenderTargetEx( lua_State *L )
 {
     const char *name = luaL_checkstring( L, 1 );
-    const int width = (int)luaL_checknumber( L, 2 );
-    const int height = (int)luaL_checknumber( L, 3 );
-    const int sizeMode = clamp( (int)luaL_checknumber( L, 4 ), 0, 9 );
-    const int depthMode = clamp( (int)luaL_checknumber( L, 5 ), 0, 3 );
-    const int textureFlags = (int)luaL_checknumber( L, 6 );
-    const int targetFlags = (int)luaL_checknumber( L, 7 );
-    const int format = (int)luaL_checknumber( L, 8 );
-    if ( format < -1 || format >= NUM_IMAGE_FORMATS ||
-         ( textureFlags & ( TEXTUREFLAGS_PROCEDURAL | TEXTUREFLAGS_ENVMAP ) ) )
+    const int width = HL2SB_CheckRenderInteger( L, 2 );
+    const int height = HL2SB_CheckRenderInteger( L, 3 );
+    const int sizeMode = clamp( HL2SB_CheckRenderInteger( L, 4 ), 0, 9 );
+    const int depthMode = clamp( HL2SB_CheckRenderInteger( L, 5 ), 0, 3 );
+    const int textureFlags = HL2SB_CheckRenderInteger( L, 6 );
+    const int targetFlags = HL2SB_CheckRenderInteger( L, 7 );
+    const int format = HL2SB_CheckRenderInteger( L, 8 );
+    if ( format < -1 || format >= NUM_IMAGE_FORMATS )
         return 0;
 
-    ITexture *texture = materials->CreateNamedRenderTargetTextureEx(
+    ITexture *texture = OPGM_GetNamedLuaRenderTarget(
         name, width, height, (RenderTargetSizeMode_t)sizeMode,
         format == -1 ? materials->GetBackBufferFormat() : (ImageFormat)format,
         (MaterialRenderTargetDepth_t)depthMode, textureFlags, targetFlags );
@@ -853,22 +890,13 @@ LUA_BINDING_BEGIN( Renders, Clear, "library", "Clears the current render target 
 }
 LUA_BINDING_END()
 
-// render.SetRenderTarget( texture ) -- nil restores the frame buffer.
 LUA_BINDING_BEGIN( Renders, SetRenderTarget, "library", "Sets the render target to draw into.", "client" )
 {
+    ITexture **texture = (ITexture **)luaL_testudata( L, 1, LUA_ITEXTUREMETANAME );
     CMatRenderContextPtr pRenderContext( materials );
-    // Reference behaviour (reference): the binding flushes the context
-    // BEFORE the switch, so draws queued in the outgoing target are
-    // submitted to it and cannot bleed into the incoming one.
+    // Submit pending draws to the outgoing target before switching.
     pRenderContext->Flush( false );
-    if ( lua_isnoneornil( L, 1 ) )
-    {
-        pRenderContext->SetRenderTarget( NULL );
-    }
-    else
-    {
-        pRenderContext->SetRenderTarget( LUA_BINDING_ARGUMENT( luaL_checkitexture, 1, "texture" ) );
-    }
+    pRenderContext->SetRenderTarget( texture ? *texture : NULL );
     return 0;
 }
 LUA_BINDING_END()
@@ -948,12 +976,33 @@ LUA_BINDING_BEGIN( Renders, SetLightingMode, "library", "Sets the fixed lighting
 }
 LUA_BINDING_END()
 
+static bool OPGM_ReadRenderViewport( lua_State *L, int first, int &x, int &y, int &width, int &height )
+{
+    const double left = luaL_checknumber( L, first );
+    const double top = luaL_checknumber( L, first + 1 );
+    const double wide = luaL_checknumber( L, first + 2 );
+    const double tall = luaL_checknumber( L, first + 3 );
+    // The native viewport uses full target bounds if either size is negative.
+    // Failed x86 size conversions select that path through the negative sentinel.
+    if ( !HL2SB_TryRenderInteger( wide, width ) )
+        width = -1;
+    if ( !HL2SB_TryRenderInteger( tall, height ) )
+        height = -1;
+    if ( width < 0 || height < 0 )
+    {
+        x = y = 0;
+        return true;
+    }
+    // Backends take unsigned viewport origins, so a failed conversion must
+    // not submit the integer sentinel as a device coordinate.
+    return HL2SB_TryRenderInteger( left, x ) && HL2SB_TryRenderInteger( top, y );
+}
+
 LUA_BINDING_BEGIN( Renders, SetViewPort, "library", "Sets the current render viewport.", "client" )
 {
-    const int x = (int)luaL_checknumber( L, 1 );
-    const int y = (int)luaL_checknumber( L, 2 );
-    const int width = (int)luaL_checknumber( L, 3 );
-    const int height = (int)luaL_checknumber( L, 4 );
+    int x, y, width, height;
+    if ( !OPGM_ReadRenderViewport( L, 1, x, y, width, height ) )
+        return 0;
     CMatRenderContextPtr context( materials );
     context->Viewport( x, y, width, height );
     return 0;
@@ -982,25 +1031,11 @@ LUA_BINDING_BEGIN( Renders, PushRenderTarget, "library", "Pushes a render target
 {
     ITexture **texture = (ITexture **)luaL_testudata( L, 1, LUA_ITEXTUREMETANAME );
     ITexture *pTexture = texture ? *texture : NULL;
-    const bool bExplicitViewport = lua_type( L, 2 ) == LUA_TNUMBER;
-    int nX = 0, nY = 0, nW = 0, nH = 0;
-    if ( bExplicitViewport )
-    {
-        nX = HL2SB_CheckRenderInteger( L, 2 );
-        nY = HL2SB_CheckRenderInteger( L, 3 );
-        nW = HL2SB_CheckRenderInteger( L, 4 );
-        nH = HL2SB_CheckRenderInteger( L, 5 );
-    }
+    int nX, nY, nW, nH;
+    const bool bExplicitViewport = lua_type( L, 2 ) == LUA_TNUMBER &&
+        OPGM_ReadRenderViewport( L, 2, nX, nY, nW, nH );
     CMatRenderContextPtr pRenderContext( materials );
     pRenderContext->Flush( false );
-    IMatRenderContextInternal *internal = static_cast<IMatRenderContextInternal *>(pRenderContext.operator->());
-    HL2SBRenderTargetState state = {internal->GetIntRenderingParameter(INT_RENDERPARM_WRITE_DEPTH_TO_DESTALPHA), lua_toboolean(L, 6) != 0};
-    s_RenderTargetDepthAlpha.Push(state);
-    if (state.iconAlpha) {
-        pRenderContext->SetIntRenderingParameter(INT_RENDERPARM_WRITE_DEPTH_TO_DESTALPHA, 0);
-        pRenderContext->OverrideAlphaWriteEnable(true, true);
-    }
-
     if ( bExplicitViewport )
     {
         pRenderContext->PushRenderTargetAndViewport( pTexture, nX, nY, nW, nH );
@@ -1009,13 +1044,14 @@ LUA_BINDING_BEGIN( Renders, PushRenderTarget, "library", "Pushes a render target
     {
         pRenderContext->PushRenderTargetAndViewport( pTexture );
     }
+    ++s_nOPGMLuaRenderTargetDepth;
     return 0;
 }
 LUA_BINDING_END()
 
 LUA_BINDING_BEGIN( Renders, PopRenderTarget, "library", "Pops a render target pushed with PushRenderTarget.", "client" )
 {
-    if ( s_RenderTargetDepthAlpha.Count() == 0 )
+    if ( s_nOPGMLuaRenderTargetDepth == 0 )
     {
         Warning( "render.PopRenderTarget underflow\n" );
         return 0;
@@ -1023,17 +1059,7 @@ LUA_BINDING_BEGIN( Renders, PopRenderTarget, "library", "Pops a render target pu
     CMatRenderContextPtr pRenderContext( materials );
     pRenderContext->Flush( false );
     pRenderContext->PopRenderTargetAndViewport();
-    if (s_RenderTargetDepthAlpha.Count()) {
-        HL2SBRenderTargetState state = s_RenderTargetDepthAlpha.Top();
-        s_RenderTargetDepthAlpha.Pop();
-        if (state.iconAlpha) {
-            pRenderContext->SetIntRenderingParameter(INT_RENDERPARM_WRITE_DEPTH_TO_DESTALPHA, state.depthAlpha);
-            bool enclosingIcon = false;
-            for (int i = 0; i < s_RenderTargetDepthAlpha.Count(); ++i)
-                enclosingIcon = enclosingIcon || s_RenderTargetDepthAlpha[i].iconAlpha;
-            pRenderContext->OverrideAlphaWriteEnable(enclosingIcon, true);
-        }
-    }
+    --s_nOPGMLuaRenderTargetDepth;
     return 0;
 }
 LUA_BINDING_END()
@@ -1381,6 +1407,22 @@ LUA_BINDING_BEGIN( Renders, DrawScreenQuadEx, "library", "Draws a textured scree
 }
 LUA_BINDING_END()
 
+static float OPGM_ReadRenderViewNumber( lua_State *L, int iTable, const char *pszKey, float flDefault )
+{
+    lua_getfield( L, iTable, pszKey );
+    const float flValue = lua_type( L, -1 ) == LUA_TNUMBER ? (float)lua_tonumber( L, -1 ) : flDefault;
+    lua_pop( L, 1 );
+    return flValue;
+}
+
+static int OPGM_ReadRenderViewCoordinate( lua_State *L, const char *pszKey, int iDefault )
+{
+    const float flValue = OPGM_ReadRenderViewNumber( L, 1, pszKey, (float)iDefault );
+    int iValue = iDefault;
+    HL2SB_TryRenderInteger( flValue, iValue );
+    return iValue;
+}
+
 // render.RenderView( viewData ) -- GMod's recursive scene render: runs a full
 // world/entity draw into the CURRENT render target from inside a hook.  The
 // portalgun renders each portal's view into its own render target with this
@@ -1408,18 +1450,13 @@ LUA_BINDING_BEGIN( Renders, RenderView, "library", "Renders a scene view into th
     viewSetup.height = 480;
 
     const CViewSetup *pCurrent = view->GetViewSetup();
-    int nScreenWidth = 640, nScreenHeight = 480;
     if ( pCurrent != NULL )
     {
         viewSetup = *pCurrent;
-        nScreenWidth = pCurrent->width;
-        nScreenHeight = pCurrent->height;
     }
     else
     {
-        engine->GetScreenSize( nScreenWidth, nScreenHeight );
-        viewSetup.width = nScreenWidth;
-        viewSetup.height = nScreenHeight;
+        engine->GetScreenSize( viewSetup.width, viewSetup.height );
         viewSetup.origin = vec3_origin;
         viewSetup.angles = vec3_angle;
     }
@@ -1434,70 +1471,71 @@ LUA_BINDING_BEGIN( Renders, RenderView, "library", "Renders a scene view into th
         viewSetup.angles = luaL_checkangle( L, -1 );
     lua_pop( L, 1 );
 
-    lua_getfield( L, 1, "x" );
-    if ( lua_isnumber( L, -1 ) ) viewSetup.x = (int)lua_tonumber( L, -1 );
-    lua_pop( L, 1 );
+    viewSetup.x = OPGM_ReadRenderViewCoordinate( L, "x", viewSetup.x );
+    viewSetup.y = OPGM_ReadRenderViewCoordinate( L, "y", viewSetup.y );
+    viewSetup.width = OPGM_ReadRenderViewCoordinate( L, "w", viewSetup.width );
+    viewSetup.height = OPGM_ReadRenderViewCoordinate( L, "h", viewSetup.height );
 
-    lua_getfield( L, 1, "y" );
-    if ( lua_isnumber( L, -1 ) ) viewSetup.y = (int)lua_tonumber( L, -1 );
-    lua_pop( L, 1 );
+    viewSetup.fov = OPGM_ReadRenderViewNumber( L, 1, "fov", viewSetup.fov );
+    viewSetup.zNear = OPGM_ReadRenderViewNumber( L, 1, "znear", viewSetup.zNear );
+    viewSetup.zFar = OPGM_ReadRenderViewNumber( L, 1, "zfar", viewSetup.zFar );
 
-    lua_getfield( L, 1, "w" );
-    if ( lua_isnumber( L, -1 ) ) viewSetup.width = (int)lua_tonumber( L, -1 );
-    lua_pop( L, 1 );
-
-    lua_getfield( L, 1, "h" );
-    if ( lua_isnumber( L, -1 ) ) viewSetup.height = (int)lua_tonumber( L, -1 );
-    lua_pop( L, 1 );
-
-    lua_getfield( L, 1, "fov" );
-    if ( lua_isnumber( L, -1 ) ) viewSetup.fov = (float)lua_tonumber( L, -1 );
-    lua_pop( L, 1 );
-
-    lua_getfield( L, 1, "znear" );
-    if ( lua_isnumber( L, -1 ) ) viewSetup.zNear = (float)lua_tonumber( L, -1 );
-    lua_pop( L, 1 );
-
-    lua_getfield( L, 1, "zfar" );
-    if ( lua_isnumber( L, -1 ) ) viewSetup.zFar = (float)lua_tonumber( L, -1 );
-    lua_pop( L, 1 );
-
-    lua_getfield( L, 1, "aspect" );
-    if ( lua_isnumber( L, -1 ) ) viewSetup.m_flAspectRatio = (float)lua_tonumber( L, -1 );
-    lua_pop( L, 1 );
-
+    viewSetup.m_flAspectRatio = engine->GetScreenAspectRatio();
+    if ( !( viewSetup.m_flAspectRatio > 0.0f ) && viewSetup.height > 0 )
+        viewSetup.m_flAspectRatio = (float)viewSetup.width / (float)viewSetup.height;
+    viewSetup.m_flAspectRatio = OPGM_ReadRenderViewNumber( L, 1, "aspect", viewSetup.m_flAspectRatio );
     // The reference reads the legacy alias after aspect, so it takes precedence.
-    lua_getfield( L, 1, "aspectratio" );
-    if ( lua_isnumber( L, -1 ) ) viewSetup.m_flAspectRatio = (float)lua_tonumber( L, -1 );
-    lua_pop( L, 1 );
+    viewSetup.m_flAspectRatio = OPGM_ReadRenderViewNumber( L, 1, "aspectratio", viewSetup.m_flAspectRatio );
+    viewSetup.fovViewmodel = OPGM_ReadRenderViewNumber( L, 1, "viewmodelfov", viewSetup.fovViewmodel );
+    viewSetup.zNearViewmodel = OPGM_ReadRenderViewNumber( L, 1, "znearviewmodel", viewSetup.zNearViewmodel );
+    viewSetup.zFarViewmodel = OPGM_ReadRenderViewNumber( L, 1, "zfarviewmodel", viewSetup.zFarViewmodel );
 
-    lua_getfield( L, 1, "viewmodelfov" );
-    if ( lua_isnumber( L, -1 ) ) viewSetup.fovViewmodel = (float)lua_tonumber( L, -1 );
-    lua_pop( L, 1 );
-    lua_getfield( L, 1, "znearviewmodel" );
-    if ( lua_isnumber( L, -1 ) ) viewSetup.zNearViewmodel = (float)lua_tonumber( L, -1 );
-    lua_pop( L, 1 );
-    lua_getfield( L, 1, "zfarviewmodel" );
-    if ( lua_isnumber( L, -1 ) ) viewSetup.zFarViewmodel = (float)lua_tonumber( L, -1 );
+    lua_getfield( L, 1, "offcenter" );
+    const bool bOffCenter = lua_istable( L, -1 ) && viewSetup.width > 0 && viewSetup.height > 0;
+    if ( bOffCenter )
+    {
+        const float flWidth = (float)viewSetup.width;
+        const float flHeight = (float)viewSetup.height;
+        const float flLeft = viewSetup.m_bOffCenter ? viewSetup.m_flOffCenterLeft : 0.0f;
+        const float flRight = viewSetup.m_bOffCenter ? viewSetup.m_flOffCenterRight : flWidth;
+        const float flTop = viewSetup.m_bOffCenter ? viewSetup.m_flOffCenterTop : flHeight;
+        const float flBottom = viewSetup.m_bOffCenter ? viewSetup.m_flOffCenterBottom : 0.0f;
+        viewSetup.m_flOffCenterLeft = OPGM_ReadRenderViewNumber( L, -1, "left", flLeft ) / flWidth;
+        viewSetup.m_flOffCenterRight = OPGM_ReadRenderViewNumber( L, -1, "right", flRight ) / flWidth;
+        viewSetup.m_flOffCenterTop = OPGM_ReadRenderViewNumber( L, -1, "top", flTop ) / flHeight;
+        viewSetup.m_flOffCenterBottom = OPGM_ReadRenderViewNumber( L, -1, "bottom", flBottom ) / flHeight;
+    }
+    viewSetup.m_bOffCenter = bOffCenter;
     lua_pop( L, 1 );
 
     lua_getfield( L, 1, "ortho" );
-    if ( lua_istable( L, -1 ) )
+    const bool bOrthoTable = lua_istable( L, -1 );
+    const bool bLegacyOrtho = lua_isboolean( L, -1 ) && lua_toboolean( L, -1 );
+    if ( bOrthoTable || bLegacyOrtho )
     {
-        viewSetup.m_bOrtho = true;
-        lua_getfield( L, -1, "left" );   viewSetup.m_OrthoLeft   = (float)luaL_optnumber( L, -1, 0.0f );  lua_pop( L, 1 );
-        lua_getfield( L, -1, "top" );    viewSetup.m_OrthoTop     = (float)luaL_optnumber( L, -1, 0.0f );  lua_pop( L, 1 );
-        lua_getfield( L, -1, "right" );  viewSetup.m_OrthoRight   = (float)luaL_optnumber( L, -1, 0.0f );  lua_pop( L, 1 );
-        lua_getfield( L, -1, "bottom" ); viewSetup.m_OrthoBottom  = (float)luaL_optnumber( L, -1, 0.0f );  lua_pop( L, 1 );
+        const int iOrthoTable = bOrthoTable ? -1 : 1;
+        const float flLeft = viewSetup.m_bOrtho ? viewSetup.m_OrthoLeft : 0.0f;
+        const float flRight = viewSetup.m_bOrtho ? viewSetup.m_OrthoRight : 0.0f;
+        const float flTop = viewSetup.m_bOrtho ? viewSetup.m_OrthoTop : 0.0f;
+        const float flBottom = viewSetup.m_bOrtho ? viewSetup.m_OrthoBottom : 0.0f;
+        viewSetup.m_OrthoLeft = OPGM_ReadRenderViewNumber( L, iOrthoTable, bOrthoTable ? "left" : "ortholeft", flLeft );
+        viewSetup.m_OrthoRight = OPGM_ReadRenderViewNumber( L, iOrthoTable, bOrthoTable ? "right" : "orthoright", flRight );
+        viewSetup.m_OrthoTop = OPGM_ReadRenderViewNumber( L, iOrthoTable, bOrthoTable ? "top" : "orthotop", flTop );
+        viewSetup.m_OrthoBottom = OPGM_ReadRenderViewNumber( L, iOrthoTable, bOrthoTable ? "bottom" : "orthobottom", flBottom );
     }
+    viewSetup.m_bOrtho = bOrthoTable || bLegacyOrtho;
     lua_pop( L, 1 );
 
     lua_getfield( L, 1, "drawviewmodel" );
-    bool bDrawViewModel = lua_isnoneornil( L, -1 ) ? true : ( lua_toboolean( L, -1 ) != 0 );
+    const bool bDrawViewModel = !lua_isboolean( L, -1 ) || lua_toboolean( L, -1 );
     lua_pop( L, 1 );
 
     lua_getfield( L, 1, "drawhud" );
-    bool bDrawHud = lua_toboolean( L, -1 ) != 0;
+    const bool bDrawHud = lua_isboolean( L, -1 ) && lua_toboolean( L, -1 );
+    lua_pop( L, 1 );
+
+    lua_getfield( L, 1, "drawviewer" );
+    const bool bForceDrawViewer = lua_isboolean( L, -1 ) && lua_toboolean( L, -1 );
     lua_pop( L, 1 );
 
     lua_getfield( L, 1, "dopostprocess" );
@@ -1514,7 +1552,7 @@ LUA_BINDING_BEGIN( Renders, RenderView, "library", "Renders a scene view into th
 
     viewSetup.m_bRenderToSubrectOfLargerScreen =
         ( viewSetup.x != 0 || viewSetup.y != 0 ||
-          viewSetup.width != nScreenWidth || viewSetup.height != nScreenHeight );
+          viewSetup.width != ScreenWidth() || viewSetup.height != ScreenHeight() );
 
     // The main frame dispatches RenderScene before the native RenderView.
     // A view requested from Lua must not consume that hook's dispatch.
@@ -1528,7 +1566,25 @@ LUA_BINDING_BEGIN( Renders, RenderView, "library", "Renders a scene view into th
     if ( !bDrawMonitors )
         whatToDraw |= RENDERVIEW_SUPPRESSMONITORRENDERING;
 
-    view->RenderView( viewSetup, VIEW_CLEAR_COLOR | VIEW_CLEAR_DEPTH | VIEW_CLEAR_STENCIL, whatToDraw );
+    lua_getfield( L, 1, "viewid" );
+    int iViewID = VIEW_MAIN;
+    if ( lua_type( L, -1 ) == LUA_TNUMBER )
+        HL2SB_TryRenderInteger( lua_tonumber( L, -1 ), iViewID );
+    lua_pop( L, 1 );
+    const view_id_t viewID = (view_id_t)clamp( iViewID, (int)VIEW_MAIN, (int)OPGM_VIEW_LUA_MAX );
+
+    extern bool HL2SB_GetLuaViewDrawViewer();
+    extern void HL2SB_SetLuaViewDrawViewer( bool bSet );
+    extern void HL2SB_ResetDrawLocalPlayerCache();
+    const bool bPrevDrawViewer = HL2SB_GetLuaViewDrawViewer();
+    if ( bForceDrawViewer )
+        HL2SB_SetLuaViewDrawViewer( true );
+    HL2SB_ResetDrawLocalPlayerCache();
+    CViewRender::GetMainView()->OPGM_RenderViewWithID( viewSetup,
+        VIEW_CLEAR_COLOR | VIEW_CLEAR_DEPTH | VIEW_CLEAR_STENCIL, whatToDraw, viewID );
+    if ( bForceDrawViewer )
+        HL2SB_SetLuaViewDrawViewer( bPrevDrawViewer );
+    HL2SB_ResetDrawLocalPlayerCache();
     return 0;
 }
 LUA_BINDING_END()
@@ -1697,7 +1753,8 @@ LUA_BINDING_END()
 static int s_nCam2DDepth = 0;   // open cam.Start2D without a matching cam.End
 static int s_nCamViewDepth = 0; // 3D views pushed through cam.Start
 static int s_nCam3D2DDepth = 0; // independent 3D2D model scopes
-enum LuaCameraScope { LUA_CAMERA_2D, LUA_CAMERA_3D, LUA_CAMERA_3D2D, LUA_CAMERA_MODEL_MATRIX };
+static int s_nOPGMCamOrthoDepth = 0;
+enum LuaCameraScope { LUA_CAMERA_2D, LUA_CAMERA_3D, LUA_CAMERA_3D2D, LUA_CAMERA_MODEL_MATRIX, LUA_CAMERA_ORTHO };
 static CUtlVector<LuaCameraScope> s_LuaCameraScopes;
 
 static void HL2SB_ForgetLuaCameraScope( LuaCameraScope scope )
@@ -1757,14 +1814,27 @@ static void HL2SB_PopCam2D()
   pRenderContext->PopMatrix();
 }
 
+static void OPGM_ReadCamViewportField( lua_State *L, const char *name, int &value )
+{
+  lua_getfield( L, 1, name );
+  if ( lua_type( L, -1 ) == LUA_TNUMBER )
+  {
+    const double number = lua_tonumber( L, -1 );
+    int pixel;
+    if ( HL2SB_TryRenderInteger( number, pixel ) )
+      HL2SB_TryRenderInteger( static_cast<float>( number ), value );
+  }
+  lua_pop( L, 1 );
+}
+
 static int cam_Start (lua_State *L) {
   luaL_checktype( L, 1, LUA_TTABLE );
 
   lua_getfield( L, 1, "type" );
-  const char *pszType = luaL_optstring( L, -1, "3D" );
+  const bool bTwoDimensional = lua_type( L, -1 ) == LUA_TSTRING && lua_tostring( L, -1 )[0] == '2';
   lua_pop( L, 1 );
 
-  if ( !Q_stricmp( pszType, "2D" ) )
+  if ( bTwoDimensional )
   {
     HL2SB_PushCam2D();
     s_nCam2DDepth++;
@@ -1783,37 +1853,50 @@ static int cam_Start (lua_State *L) {
   if ( !lua_isnil( L, -1 ) ) viewSetup.angles = luaL_checkangle( L, -1 );
   lua_pop( L, 1 );
 
-  lua_getfield( L, 1, "fov" );
-  if ( !lua_isnil( L, -1 ) ) viewSetup.fov = (float)lua_tonumber( L, -1 );
+  viewSetup.fov = OPGM_ReadRenderViewNumber( L, 1, "fov", viewSetup.fov );
+  OPGM_ReadCamViewportField( L, "x", viewSetup.x );
+  OPGM_ReadCamViewportField( L, "y", viewSetup.y );
+  OPGM_ReadCamViewportField( L, "w", viewSetup.width );
+  OPGM_ReadCamViewportField( L, "h", viewSetup.height );
+  viewSetup.m_flAspectRatio = OPGM_ReadRenderViewNumber( L, 1, "aspect", viewSetup.m_flAspectRatio );
+  viewSetup.zNear = OPGM_ReadRenderViewNumber( L, 1, "znear", viewSetup.zNear );
+  viewSetup.zFar = OPGM_ReadRenderViewNumber( L, 1, "zfar", viewSetup.zFar );
+
+  lua_getfield( L, 1, "subrect" );
+  const bool bSubrect = viewSetup.x != 0 || viewSetup.y != 0 ||
+                        viewSetup.width != ScreenWidth() || viewSetup.height != ScreenHeight();
+  viewSetup.m_bRenderToSubrectOfLargerScreen = lua_isboolean( L, -1 ) ? lua_toboolean( L, -1 ) != 0 : bSubrect;
   lua_pop( L, 1 );
 
-  lua_getfield( L, 1, "x" );
-  if ( !lua_isnil( L, -1 ) ) viewSetup.x = (int)lua_tonumber( L, -1 );
+  lua_getfield( L, 1, "offcenter" );
+  const bool bOffCenter = lua_istable( L, -1 ) && viewSetup.width > 0 && viewSetup.height > 0;
+  if ( bOffCenter )
+  {
+    const float width = static_cast<float>( viewSetup.width );
+    const float height = static_cast<float>( viewSetup.height );
+    const bool bPreviousOffCenter = viewSetup.m_bOffCenter;
+    const float invWidth = 1.0f / width;
+    const float invHeight = 1.0f / height;
+    viewSetup.m_flOffCenterLeft = OPGM_ReadRenderViewNumber( L, -1, "left", bPreviousOffCenter ? viewSetup.m_flOffCenterLeft : 0.0f ) * invWidth;
+    viewSetup.m_flOffCenterRight = OPGM_ReadRenderViewNumber( L, -1, "right", bPreviousOffCenter ? viewSetup.m_flOffCenterRight : width ) * invWidth;
+    viewSetup.m_flOffCenterBottom = OPGM_ReadRenderViewNumber( L, -1, "bottom", bPreviousOffCenter ? viewSetup.m_flOffCenterBottom : 0.0f ) * invHeight;
+    viewSetup.m_flOffCenterTop = OPGM_ReadRenderViewNumber( L, -1, "top", bPreviousOffCenter ? viewSetup.m_flOffCenterTop : height ) * invHeight;
+  }
   lua_pop( L, 1 );
-  lua_getfield( L, 1, "y" );
-  if ( !lua_isnil( L, -1 ) ) viewSetup.y = (int)lua_tonumber( L, -1 );
-  lua_pop( L, 1 );
-  lua_getfield( L, 1, "w" );
-  if ( !lua_isnil( L, -1 ) ) viewSetup.width = (int)lua_tonumber( L, -1 );
-  lua_pop( L, 1 );
-  lua_getfield( L, 1, "h" );
-  if ( !lua_isnil( L, -1 ) ) viewSetup.height = (int)lua_tonumber( L, -1 );
-  bool bCustomViewport = !lua_isnil( L, -1 );
-  lua_pop( L, 1 );
+  viewSetup.m_bOffCenter = bOffCenter;
 
-  lua_getfield( L, 1, "aspect" );
-  if ( !lua_isnil( L, -1 ) )
-    viewSetup.m_flAspectRatio = (float)lua_tonumber( L, -1 );
-  else if ( bCustomViewport )
-    viewSetup.m_flAspectRatio = 0.0f;
+  lua_getfield( L, 1, "ortho" );
+  const bool bOrtho = lua_istable( L, -1 );
+  if ( bOrtho )
+  {
+    const bool bPreviousOrtho = viewSetup.m_bOrtho;
+    viewSetup.m_OrthoLeft = OPGM_ReadRenderViewNumber( L, -1, "left", bPreviousOrtho ? viewSetup.m_OrthoLeft : 0.0f );
+    viewSetup.m_OrthoRight = OPGM_ReadRenderViewNumber( L, -1, "right", bPreviousOrtho ? viewSetup.m_OrthoRight : 0.0f );
+    viewSetup.m_OrthoTop = OPGM_ReadRenderViewNumber( L, -1, "top", bPreviousOrtho ? viewSetup.m_OrthoTop : 0.0f );
+    viewSetup.m_OrthoBottom = OPGM_ReadRenderViewNumber( L, -1, "bottom", bPreviousOrtho ? viewSetup.m_OrthoBottom : 0.0f );
+  }
   lua_pop( L, 1 );
-
-  lua_getfield( L, 1, "znear" );
-  if ( !lua_isnil( L, -1 ) ) viewSetup.zNear = (float)lua_tonumber( L, -1 );
-  lua_pop( L, 1 );
-  lua_getfield( L, 1, "zfar" );
-  if ( !lua_isnil( L, -1 ) ) viewSetup.zFar = (float)lua_tonumber( L, -1 );
-  lua_pop( L, 1 );
+  viewSetup.m_bOrtho = bOrtho;
 
   render->Push3DView( viewSetup, 0, NULL, view->GetFrustum() );
   s_nCamViewDepth++;
@@ -1828,10 +1911,7 @@ static int cam_Start (lua_State *L) {
 // and the whole frame renders black.
 static int cam_End2D (lua_State *L) {
   if ( s_nCam2DDepth <= 0 )
-  {
-    Warning( "cam.End2D() called without a matching cam.Start2D()!\n" );
-    return 0;
-  }
+    return luaL_error( L, "cam.End2D underflow" );
   s_nCam2DDepth--;
   HL2SB_ForgetLuaCameraScope( LUA_CAMERA_2D );
   HL2SB_PopCam2D();
@@ -1840,10 +1920,7 @@ static int cam_End2D (lua_State *L) {
 
 static int cam_End3D (lua_State *L) {
   if ( s_nCamViewDepth <= 0 )
-  {
-    Warning( "cam.End3D() called without a matching cam.Start3D()!\n" );
-    return 0;
-  }
+    return luaL_error( L, "cam.End3D underflow" );
   s_nCamViewDepth--;
   HL2SB_ForgetLuaCameraScope( LUA_CAMERA_3D );
   render->PopView( view->GetFrustum() );
@@ -1851,14 +1928,70 @@ static int cam_End3D (lua_State *L) {
 }
 
 static int cam_End (lua_State *L) {
-  // The generic closer: unwind whichever kind is open (2D first, GMod order).
-  if ( s_nCam2DDepth > 0 )
-  {
-    return cam_End2D( L );
-  }
-  if ( s_nCamViewDepth > 0 )
-    return cam_End3D( L );
+  if ( s_nCamViewDepth <= 0 )
+    return luaL_error( L, "cam.End underflow" );
+  return cam_End3D( L );
+}
+
+static int OPGM_CamStartOrthoView( lua_State *L )
+{
+  const float left = luaL_checknumber( L, 1 );
+  const float top = luaL_checknumber( L, 2 );
+  const float right = luaL_checknumber( L, 3 );
+  const float bottom = luaL_checknumber( L, 4 );
+
+  CMatRenderContextPtr context( materials );
+  context->MatrixMode( MATERIAL_PROJECTION );
+  context->PushMatrix();
+  context->LoadIdentity();
+  context->Scale( 1.0f, -1.0f, 1.0f );
+  context->Ortho( left, top, right, bottom, -99999.0, 99999.0 );
+  ++s_nOPGMCamOrthoDepth;
+  s_LuaCameraScopes.AddToTail( LUA_CAMERA_ORTHO );
   return 0;
+}
+
+static int OPGM_CamEndOrthoView( lua_State *L )
+{
+  if ( s_nOPGMCamOrthoDepth <= 0 )
+    return luaL_error( L, "cam.EndOrthoView underflow" );
+
+  CMatRenderContextPtr context( materials );
+  context->MatrixMode( MATERIAL_PROJECTION );
+  context->PopMatrix();
+  --s_nOPGMCamOrthoDepth;
+  HL2SB_ForgetLuaCameraScope( LUA_CAMERA_ORTHO );
+  return 0;
+}
+
+static int OPGM_CamGetProjectionMatrix( lua_State *L )
+{
+  CMatRenderContextPtr context( materials );
+  VMatrix matrix;
+  context->GetMatrix( MATERIAL_PROJECTION, &matrix );
+  lua_pushvmatrix( L, matrix );
+  return 1;
+}
+
+static int OPGM_CamGetViewMatrix( lua_State *L )
+{
+  CMatRenderContextPtr context( materials );
+  VMatrix matrix;
+  context->GetMatrix( MATERIAL_VIEW, &matrix );
+  lua_pushvmatrix( L, matrix );
+  return 1;
+}
+
+static int OPGM_CamApplyShake( lua_State *L )
+{
+  Vector position = luaL_checkvector( L, 1 );
+  QAngle angles = luaL_checkangle( L, 2 );
+  const float factor = luaL_checknumber( L, 3 );
+  vieweffects->CalcShake();
+  vieweffects->ApplyShake( position, angles, factor );
+  lua_pushvector( L, position );
+  lua_pushangle( L, angles );
+  return 2;
 }
 
 // cam.IgnoreZ( ignore ) -- depth override for subsequent 2D/3D2D draws.
@@ -1920,10 +2053,7 @@ static int cam_End3D2D (lua_State *L) {
 	if ( !g_pMatSystemSurface )
 		return 0;
 	if ( s_nCam3D2DDepth <= 0 )
-	{
-		Warning( "cam.End3D2D() called without a matching cam.Start3D2D()!\n" );
-		return 0;
-	}
+		return luaL_error( L, "cam.End3D2D underflow" );
 	--s_nCam3D2DDepth;
 	HL2SB_ForgetLuaCameraScope( LUA_CAMERA_3D2D );
 	// Text is batched by the surface; submit it while the 3D2D model
@@ -1954,6 +2084,7 @@ void HL2SB_UnwindLuaCameraScopes( lua_State *L, int depth )
     case LUA_CAMERA_3D: cam_End3D( L ); break;
     case LUA_CAMERA_3D2D: cam_End3D2D( L ); break;
     case LUA_CAMERA_MODEL_MATRIX: Renders_PopModelMatrix( L ); break;
+    case LUA_CAMERA_ORTHO: OPGM_CamEndOrthoView( L ); break;
     }
     if ( s_LuaCameraScopes.Count() == before )
       break;
@@ -1974,6 +2105,11 @@ static const luaL_Reg cam_funcs[] = {
   { "PushModelMatrix", Renders_PushModelMatrix },
   { "PopModelMatrix", Renders_PopModelMatrix },
   { "GetModelMatrix", Renders_GetModelMatrix },
+  { "GetProjectionMatrix", OPGM_CamGetProjectionMatrix },
+  { "GetViewMatrix", OPGM_CamGetViewMatrix },
+  { "StartOrthoView", OPGM_CamStartOrthoView },
+  { "EndOrthoView", OPGM_CamEndOrthoView },
+  { "ApplyShake", OPGM_CamApplyShake },
   { NULL, NULL }
 };
 
@@ -3652,10 +3788,12 @@ struct LuaMeshVertex
     Vector tangent;
     Vector binormal;
     unsigned char color[4];
+    unsigned char specular[4];
     float texcoord[8][4];
     float userData[4];
     float boneWeights[2];
     unsigned char boneIndices[3];
+    bool hasUserData;
 };
 
 struct LuaStaticMesh
@@ -3692,6 +3830,18 @@ static int LuaStaticMeshIsValid(lua_State *state)
 {
     LuaStaticMesh *object = static_cast<LuaStaticMesh *>(luaL_checkudata(state, 1, kLuaStaticMeshType));
     lua_pushboolean(state, !object->destroyed);
+    return 1;
+}
+
+static int LuaStaticMeshToString(lua_State *state)
+{
+    LuaStaticMesh *object = static_cast<LuaStaticMesh *>(luaL_testudata(state, 1, kLuaStaticMeshType));
+    if (!object || object->destroyed)
+        lua_pushliteral(state, "IMesh [NULL]");
+    else if (!object->mesh)
+        lua_pushliteral(state, "IMesh [0 verts, 0 indices]");
+    else
+        lua_pushfstring(state, "IMesh [%d verts, %d indices]", object->mesh->VertexCount(), object->mesh->IndexCount());
     return 1;
 }
 
@@ -3758,7 +3908,7 @@ static int LuaCreateStaticMesh(lua_State *state)
 {
     IMaterial *material = lua_isnoneornil(state, 1) ? NULL : luaL_checkmaterial(state, 1);
     const int boneWeights = luaL_optint(state, 2, 0);
-    if (boneWeights != 0 && boneWeights != 2)
+    if (boneWeights > 0 && boneWeights != 2)
         return luaL_argerror(state, 2, "bone weight count must be 0 or 2");
     if (material)
         material->GetNumPasses(); // Precache the material before reading its vertex format.
@@ -3768,7 +3918,7 @@ static int LuaCreateStaticMesh(lua_State *state)
     if (!(format & VERTEX_POSITION))
         return luaL_argerror(state, 1, "material has no vertex position data");
     format &= ~(VERTEX_FORMAT_COMPRESSED | VERTEX_BONE_WEIGHT_MASK | VERTEX_BONE_INDEX);
-    if (boneWeights)
+    if (boneWeights == 2)
         format |= VERTEX_BONEWEIGHT(2) | VERTEX_BONE_INDEX;
 
     LuaStaticMesh *object = static_cast<LuaStaticMesh *>(lua_newuserdata(state, sizeof(LuaStaticMesh)));
@@ -3804,8 +3954,9 @@ static void LuaWriteMeshVertices(IMesh *mesh, MaterialPrimitiveType_t primitive,
     CMeshBuilder builder;
     builder.Begin(mesh, primitive, count);
     const VertexFormat_t format = mesh->GetVertexFormat();
-    const bool tangent = tableAttributes && (format & VERTEX_TANGENT_T);
-    const bool binormal = tableAttributes && (format & VERTEX_TANGENT_S);
+    const bool tangent = (format & VERTEX_TANGENT_T) != 0;
+    const bool binormal = (format & VERTEX_TANGENT_S) != 0;
+    const bool specular = (format & VERTEX_SPECULAR) != 0;
     const bool userData = UserDataSize(format) >= 4;
     const bool boneData = skinned && NumBoneWeights(format) == 2;
     for (int i = 0; i < vertexCount; ++i)
@@ -3814,13 +3965,15 @@ static void LuaWriteMeshVertices(IMesh *mesh, MaterialPrimitiveType_t primitive,
         builder.Position3fv(vertex.position.Base());
         builder.Normal3fv(vertex.normal.Base());
         builder.Color4ubv(vertex.color);
+        if (specular)
+            builder.Specular4ubv(vertex.specular);
         if (tangent)
             builder.TangentT3fv(vertex.tangent.Base());
         if (binormal)
             builder.TangentS3fv(vertex.binormal.Base());
         if (userData)
         {
-            if (tableAttributes)
+            if (tableAttributes || vertex.hasUserData)
                 builder.UserData(vertex.userData);
             else
             {
@@ -4136,6 +4289,116 @@ static int mesh_Color32(lua_State *state)
     return 0;
 }
 
+static int mesh_Specular(lua_State *state)
+{
+    LuaMeshVertex *vertex = LuaMeshCurrent(state);
+    if (!vertex)
+        return 0;
+    unsigned char color[4];
+    for (int i = 0; i < 4; ++i)
+        color[i] = static_cast<unsigned char>(HL2SB_CheckRenderInteger(state, i + 1));
+    Q_memcpy(vertex->specular, color, sizeof(color));
+    return 0;
+}
+
+static int OPGM_MeshTangent(lua_State *state, Vector LuaMeshVertex::*field)
+{
+    LuaMeshVertex *vertex = LuaMeshCurrent(state);
+    if (!vertex)
+        return 0;
+    Vector &tangent = vertex->*field;
+    if (lua_type(state, 1) == LUA_TNUMBER)
+        tangent.Init((float)luaL_checknumber(state, 1), (float)luaL_checknumber(state, 2),
+            (float)luaL_checknumber(state, 3));
+    else
+        tangent = luaL_checkvector(state, 1);
+    return 0;
+}
+
+static int mesh_TangentS(lua_State *state)
+{
+    return OPGM_MeshTangent(state, &LuaMeshVertex::binormal);
+}
+
+static int mesh_TangentT(lua_State *state)
+{
+    return OPGM_MeshTangent(state, &LuaMeshVertex::tangent);
+}
+
+static int mesh_UserData(lua_State *state)
+{
+    LuaMeshVertex *vertex = LuaMeshCurrent(state);
+    if (!vertex)
+        return 0;
+    float userData[4];
+    for (int i = 0; i < 4; ++i)
+        userData[i] = static_cast<float>(luaL_checknumber(state, i + 1));
+    Q_memcpy(vertex->userData, userData, sizeof(userData));
+    vertex->hasUserData = true;
+    return 0;
+}
+
+static int mesh_VertexCount(lua_State *state)
+{
+    if (!s_LuaMeshBuilding)
+        return luaL_error(state, "cannot call mesh.VertexCount if no mesh was started using mesh.Begin");
+    lua_pushinteger(state, s_LuaMeshWritten);
+    return 1;
+}
+
+static void OPGM_AppendMeshQuad(const Vector (&corners)[4], const Vector &normal, const lua_Color &color)
+{
+    static const float texcoord[4][2] = { {1, 1}, {0, 1}, {0, 0}, {1, 0} };
+    for (int i = 0; i < 4 && s_LuaMeshWritten < s_LuaMeshLimit; ++i)
+    {
+        LuaMeshVertex &vertex = s_LuaMeshVertices[s_LuaMeshWritten++];
+        vertex.position = corners[i];
+        vertex.normal = normal;
+        vertex.color[0] = color.r();
+        vertex.color[1] = color.g();
+        vertex.color[2] = color.b();
+        vertex.color[3] = color.a();
+        vertex.texcoord[0][0] = texcoord[i][0];
+        vertex.texcoord[0][1] = texcoord[i][1];
+    }
+}
+
+static int mesh_Quad(lua_State *state)
+{
+    if (!s_LuaMeshBuilding)
+        return luaL_error(state, "cannot call mesh.Quad if no mesh was started using mesh.Begin");
+    const Vector corners[4] = {luaL_checkvector(state, 1), luaL_checkvector(state, 2),
+        luaL_checkvector(state, 3), luaL_checkvector(state, 4)};
+    const lua_Color color = luaL_checkcolor(state, 5);
+    Vector normal = (corners[1] - corners[0]).Cross(corners[2] - corners[0]);
+    VectorNormalize(normal);
+    OPGM_AppendMeshQuad(corners, normal, color);
+    return 0;
+}
+
+static int mesh_QuadEasy(lua_State *state)
+{
+    if (!s_LuaMeshBuilding)
+        return luaL_error(state, "cannot call mesh.QuadEasy if no mesh was started using mesh.Begin");
+    const Vector position = luaL_checkvector(state, 1);
+    const Vector normal = luaL_checkvector(state, 2);
+    const float halfWidth = 0.5f * static_cast<float>(luaL_checknumber(state, 3));
+    const float halfHeight = 0.5f * static_cast<float>(luaL_checknumber(state, 4));
+    const lua_Color color = luaL_checkcolor(state, 5);
+    const float rotation = lua_type(state, 6) == LUA_TNUMBER ? static_cast<float>(lua_tonumber(state, 6)) : 0.0f;
+
+    Vector right, up;
+    VectorVectors(normal, right, up);
+    float sine, cosine;
+    SinCos(DEG2RAD(rotation), &sine, &cosine);
+    const Vector horizontal = (right * cosine - up * sine) * halfWidth;
+    const Vector vertical = (up * cosine + right * sine) * halfHeight;
+    const Vector corners[4] = {position + horizontal + vertical, position - horizontal + vertical,
+        position - horizontal - vertical, position + horizontal - vertical};
+    OPGM_AppendMeshQuad(corners, normal, color);
+    return 0;
+}
+
 static int mesh_BoneData(lua_State *state)
 {
     LuaMeshVertex *vertex = LuaMeshCurrent(state);
@@ -4211,6 +4474,8 @@ static const luaL_Reg mesh_funcs[] = {
     {"Position", mesh_Position}, {"Normal", mesh_Normal},
     {"TexCoord", mesh_TexCoord}, {"Color", mesh_Color},
     {"Color32", mesh_Color32}, {"BoneData", mesh_BoneData}, {"AdvanceVertex", mesh_AdvanceVertex},
+    {"Specular", mesh_Specular}, {"TangentS", mesh_TangentS}, {"TangentT", mesh_TangentT},
+    {"UserData", mesh_UserData}, {"VertexCount", mesh_VertexCount}, {"Quad", mesh_Quad}, {"QuadEasy", mesh_QuadEasy},
     {NULL, NULL}
 };
 
@@ -4267,6 +4532,7 @@ LUALIB_API int luaopen_render( lua_State *L )
     {
         lua_pushvalue(L, -1); lua_setfield(L, -2, "__index");
         lua_pushcfunction(L, LuaStaticMeshGC); lua_setfield(L, -2, "__gc");
+        lua_pushcfunction(L, LuaStaticMeshToString); lua_setfield(L, -2, "__tostring");
         lua_pushcfunction(L, LuaStaticMeshGC); lua_setfield(L, -2, "Destroy");
         lua_pushcfunction(L, LuaStaticMeshDraw); lua_setfield(L, -2, "Draw");
         lua_pushcfunction(L, LuaStaticMeshDrawSkinned); lua_setfield(L, -2, "DrawSkinned");
